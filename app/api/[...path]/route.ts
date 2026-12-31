@@ -1,0 +1,740 @@
+/**
+ * Siyola REST API router — implements every endpoint in CONTRACT.md.
+ * Tenant scoping: storeId comes ONLY from the NextAuth session (super_admin
+ * may pass ?storeId=, defaulting to the first store for read convenience).
+ * Errors are {error, code?}. Auth/webhook/cron live in their own route files.
+ */
+import { NextRequest, NextResponse } from 'next/server';
+import { eq, and, desc, sql } from 'drizzle-orm';
+import { ensureReady, schema, type DB } from '@/lib/db';
+import { isDemoModeEnv, type SiyolaEnv } from '@/lib/env';
+import { requireSession } from '@/lib/auth';
+import {
+  uid, nowISO, todayISO, monthKey, json, err, parseJson, csvEscape,
+  hashPassword, defaultSettings, parseSettings, within24h, base64ToBytes,
+  validCountry, validCurrency, validTimezone, validLanguage,
+} from '@/lib/util';
+import { getAIProvider } from '@/lib/ai/provider';
+import { indexDocument } from '@/lib/rag';
+import { extractText, sourceTypeFor } from '@/lib/extract';
+import { queueSend, whatsappConfig } from '@/lib/whatsapp';
+import { processIncoming } from '@/lib/bot/engine';
+
+export const dynamic = 'force-dynamic';
+
+type Ctx = { db: DB; env: SiyolaEnv; user: { id: string; email: string; name: string; role: string; storeId: string | null }; storeId: string | null };
+
+async function resolveStoreId(db: DB, user: Ctx['user'], req: NextRequest): Promise<string | null> {
+  if (user.role === 'super_admin') {
+    const q = req.nextUrl.searchParams.get('storeId');
+    if (q) return q;
+    if (user.storeId) return user.storeId;
+    const first = await db.select({ id: schema.stores.id }).from(schema.stores).limit(1);
+    return first[0]?.id ?? null;
+  }
+  return user.storeId;
+}
+async function getStore(db: DB, storeId: string | null) {
+  if (!storeId) return null;
+  return (await db.select().from(schema.stores).where(eq(schema.stores.id, storeId)).limit(1))[0] ?? null;
+}
+const body = async (req: NextRequest): Promise<Record<string, unknown>> =>
+  (await req.json().catch(() => ({}))) as Record<string, unknown>;
+const str = (v: unknown, d = '') => (typeof v === 'string' ? v : v == null ? d : String(v));
+const num = (v: unknown, d = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : parseFloat(str(v)) || d);
+
+// Best-effort per-isolate rate limit for public/abusable endpoints
+// (register, simulator). Durable limiting would need KV/Cloudflare rules.
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+function rateLimited(key: string, limit: number, windowMs: number): boolean {
+  const now = Date.now();
+  const rec = rateBuckets.get(key);
+  if (!rec || rec.resetAt <= now) { rateBuckets.set(key, { count: 1, resetAt: now + windowMs }); return false; }
+  rec.count += 1;
+  if (rateBuckets.size > 5000) rateBuckets.clear();
+  return rec.count > limit;
+}
+const clientIp = (req: NextRequest) =>
+  req.headers.get('cf-connecting-ip') ?? req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? 'unknown';
+
+/** Onboarding checklist data for the UI (additive; safe to ignore). */
+async function onboarding(db: DB, env: SiyolaEnv, store: typeof schema.stores.$inferSelect | null) {
+  if (!store) return null;
+  const [products, kbDocs] = await Promise.all([
+    db.select({ id: schema.products.id }).from(schema.products).where(eq(schema.products.storeId, store.id)),
+    db.select({ id: schema.kbDocs.id }).from(schema.kbDocs).where(eq(schema.kbDocs.storeId, store.id)),
+  ]);
+  const cfg = whatsappConfig(env, store);
+  return {
+    whatsappConnected: !!(cfg.token && cfg.phoneNumberId),
+    whatsappPhoneNumberIdSet: !!store.whatsappPhoneNumberId,
+    hasWhatsappPhoneNumberId: !!store.whatsappPhoneNumberId,
+    productsCount: products.length,
+    kbDocsCount: kbDocs.length,
+    hasProducts: products.length > 0,
+    hasKbDocs: kbDocs.length > 0,
+    botOn: !!store.botOn,
+    country: store.country, currency: store.currency,
+    timezone: store.timezone, language: store.language,
+  };
+}
+
+export async function GET(req: NextRequest, { params }: { params: { path: string[] } }) { return handle(req, params.path); }
+export async function POST(req: NextRequest, { params }: { params: { path: string[] } }) { return handle(req, params.path); }
+export async function PATCH(req: NextRequest, { params }: { params: { path: string[] } }) { return handle(req, params.path); }
+export async function DELETE(req: NextRequest, { params }: { params: { path: string[] } }) { return handle(req, params.path); }
+export async function PUT(req: NextRequest, { params }: { params: { path: string[] } }) { return handle(req, params.path); }
+
+async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
+  const route = path.join('/');
+  const method = req.method;
+  try {
+    // ---- public: health ----
+    if (route === 'health' && method === 'GET') {
+      try {
+        const { env } = await ensureReady();
+        const cfg = whatsappConfig(env);
+        return json({
+          ok: true, demoMode: isDemoModeEnv(env),
+          integrations: {
+            whatsapp: !!(cfg.token && cfg.phoneNumberId),
+            gemini: !!env.GEMINI_API_KEY, openai: !!env.OPENAI_API_KEY,
+            d1: !!env.DB, r2: !!env.MEDIA, queue: !!env.SEND_QUEUE,
+          },
+        });
+      } catch (e) {
+        console.error('[health]', e);
+        return json({
+          ok: false, demoMode: process.env.DEMO_MODE === 'true',
+          integrations: { whatsapp: false, gemini: !!process.env.GEMINI_API_KEY, openai: !!process.env.OPENAI_API_KEY, d1: false, r2: false, queue: false },
+          error: 'database unavailable',
+        });
+      }
+    }
+    // ---- public: register ----
+    if (route === 'register' && method === 'POST') {
+      if (rateLimited(`register:${clientIp(req)}`, 10, 60 * 60 * 1000)) {
+        return err('Too many registrations from this address. Try again later.', 429, 'RATE_LIMITED');
+      }
+      const b = await body(req);
+      const storeName = str(b.storeName).trim().slice(0, 120); const email = str(b.email).toLowerCase().trim();
+      const password = str(b.password);
+      if (!storeName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8) {
+        return err('storeName, a valid email and a password of 8+ characters are required');
+      }
+      const { db } = await ensureReady();
+      const existing = await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.email, email)).limit(1);
+      if (existing.length) return err('An account with this email already exists', 409, 'EMAIL_TAKEN');
+      const storeId = uid(); const now = nowISO();
+      // Any country/currency/timezone/language the client sends — validated
+      // by format only, never mapped through a hardcoded country table.
+      const country = validCountry(b.country, 'US');
+      const currency = validCurrency(b.currency, 'USD');
+      const timezone = validTimezone(b.timezone, 'UTC');
+      const language = validLanguage(b.language, 'en');
+      await db.insert(schema.stores).values({
+        id: storeId, name: storeName, country, currency, timezone, language,
+        ownerEmail: email, settingsJson: JSON.stringify(defaultSettings(storeName)), createdAt: now,
+      });
+      const userId = uid();
+      try {
+        await db.insert(schema.users).values({
+          id: userId, storeId, email, name: str(b.ownerName).slice(0, 120), role: 'owner',
+          passwordHash: await hashPassword(password), createdAt: now,
+        });
+      } catch {
+        await db.delete(schema.stores).where(eq(schema.stores.id, storeId));
+        return err('An account with this email already exists', 409, 'EMAIL_TAKEN');
+      }
+      // Seed an approved reminder template so cron works out of the box.
+      await db.insert(schema.templates).values({
+        id: uid(), storeId, name: 'booking_reminder', category: 'UTILITY', language: language.split('-')[0],
+        body: 'Hi {{1}}, this is a reminder for your {{2}} appointment on {{3}} at {{4}}. See you soon!', status: 'approved', createdAt: now,
+      });
+      return json({ ok: true, storeId, user: { id: userId, email, role: 'owner', storeId } }, 201);
+    }
+
+    // ---- everything below requires a session ----
+    const session = await requireSession();
+    if (!session) return err('Unauthorized', 401, 'UNAUTHORIZED');
+    const { db, env } = await ensureReady();
+    const user = session.user;
+    const storeId = await resolveStoreId(db, user, req);
+    const ctx: Ctx = { db, env, user, storeId };
+    const seg = path;
+    const needStore = () => (storeId ? null : err('No store for this account', 400, 'NO_STORE'));
+
+    if (route === 'me' && method === 'GET') {
+      const store = await getStore(db, user.role === 'super_admin' ? (user.storeId ?? storeId) : storeId);
+      return json({ user, store: store ? publicStore(store) : null, onboarding: await onboarding(db, env, store) });
+    }
+
+    if (route === 'overview' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      const today = todayISO();
+      const [bookings, contacts, conversations, handoffs, tickets, orders, store, usage] = await Promise.all([
+        db.select().from(schema.bookings).where(eq(schema.bookings.storeId, storeId!)),
+        db.select().from(schema.contacts).where(eq(schema.contacts.storeId, storeId!)),
+        db.select().from(schema.conversations).where(eq(schema.conversations.storeId, storeId!)).orderBy(desc(schema.conversations.lastMessageAt)),
+        db.select().from(schema.handoffTasks).where(and(eq(schema.handoffTasks.storeId, storeId!), eq(schema.handoffTasks.status, 'pending'))),
+        db.select().from(schema.supportTickets).where(eq(schema.supportTickets.storeId, storeId!)),
+        db.select().from(schema.orders).where(eq(schema.orders.storeId, storeId!)),
+        getStore(db, storeId),
+        db.select().from(schema.usageCounters).where(and(eq(schema.usageCounters.storeId, storeId!), eq(schema.usageCounters.month, monthKey()))).limit(1),
+      ]);
+      const contactName = new Map(contacts.map((c) => [c.id, c]));
+      return json({
+        totalBookings: bookings.length,
+        newLeadsToday: contacts.filter((c) => c.createdAt.slice(0, 10) === today).length,
+        bookingsToday: bookings.filter((b) => b.date === today && b.status !== 'cancelled').length,
+        pendingHandoffs: handoffs.length,
+        openTickets: tickets.filter((t) => t.status === 'open' || t.status === 'in_progress').length,
+        revenue: orders.filter((o) => ['paid', 'preparing', 'shipped', 'done', 'delivered'].includes(o.status) && o.currency === (store?.currency ?? o.currency)).reduce((s, o) => s + o.total, 0),
+        conversations: conversations.length,
+        botOn: !!store?.botOn,
+        currency: store?.currency ?? 'USD',
+        country: store?.country ?? 'US',
+        timezone: store?.timezone ?? 'UTC',
+        language: store?.language ?? 'en',
+        whatsappConnected: !!(whatsappConfig(env, store).token && whatsappConfig(env, store).phoneNumberId),
+        whatsappPhoneNumberIdSet: !!store?.whatsappPhoneNumberId,
+        onboarding: await onboarding(db, env, store),
+        usage: { month: monthKey(), serviceMessages: usage[0]?.serviceMessages ?? 0, templateMessages: usage[0]?.templateMessages ?? 0, freeLimit: 1000 },
+        recentBookings: [...bookings].sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 5),
+        recentConversations: conversations.slice(0, 5).map((c) => ({
+          ...c, contactName: contactName.get(c.contactId)?.name ?? '', contactPhone: contactName.get(c.contactId)?.phone ?? '',
+        })),
+      });
+    }
+
+    // ---- conversations ----
+    if (route === 'conversations' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      const [conversations, contacts] = await Promise.all([
+        db.select().from(schema.conversations).where(eq(schema.conversations.storeId, storeId!)).orderBy(desc(schema.conversations.lastMessageAt)),
+        db.select().from(schema.contacts).where(eq(schema.contacts.storeId, storeId!)),
+      ]);
+      const byId = new Map(contacts.map((c) => [c.id, c]));
+      return json({ conversations: conversations.map((c) => ({ ...c, contact: byId.get(c.contactId) ?? null })) });
+    }
+    if (seg[0] === 'conversations' && seg[1]) {
+      const e = needStore(); if (e) return e;
+      const conv = (await db.select().from(schema.conversations)
+        .where(and(eq(schema.conversations.id, seg[1]), eq(schema.conversations.storeId, storeId!))).limit(1))[0];
+      if (!conv) return err('Conversation not found', 404);
+      if (seg.length === 2 && method === 'GET') {
+        const [messages, contact, tickets] = await Promise.all([
+          db.select().from(schema.messages).where(eq(schema.messages.conversationId, conv.id)).orderBy(schema.messages.createdAt),
+          db.select().from(schema.contacts).where(eq(schema.contacts.id, conv.contactId)).limit(1),
+          db.select().from(schema.supportTickets).where(eq(schema.supportTickets.conversationId, conv.id)),
+        ]);
+        await db.update(schema.conversations).set({ unread: 0 }).where(eq(schema.conversations.id, conv.id));
+        return json({ conversation: { ...conv, unread: 0 }, messages, contact: contact[0] ?? null, tickets });
+      }
+      if (seg[2] === 'message' && method === 'POST') {
+        const b = await body(req); const text = str(b.body).trim().slice(0, 4096);
+        if (!text) return err('body is required');
+        const store = await getStore(db, storeId); const contact = (await db.select().from(schema.contacts).where(eq(schema.contacts.id, conv.contactId)).limit(1))[0];
+        if (!store || !contact) return err('Store/contact not found', 404);
+        if (!within24h(conv.lastCustomerMessageAt)) {
+          return err('Outside the 24-hour window — send an approved template instead.', 409, 'OUTSIDE_24H');
+        }
+        const sent = await queueSend(db, env, store, contact.phone, text, { lastCustomerMessageAt: conv.lastCustomerMessageAt });
+        const msg = {
+          id: uid(), storeId: storeId!, conversationId: conv.id, contactId: contact.id,
+          direction: 'out', senderType: 'owner', type: 'text', body: text,
+          whatsappMessageId: sent.whatsappMessageId ?? '', status: sent.demo ? 'demo' : sent.ok ? 'sent' : 'failed', createdAt: nowISO(),
+        };
+        await db.insert(schema.messages).values(msg);
+        await db.update(schema.conversations).set({ lastMessageAt: nowISO(), botStatus: 'human' }).where(eq(schema.conversations.id, conv.id));
+        return json({ ok: sent.ok, demo: !!sent.demo, message: msg, botStatus: 'human' });
+      }
+      if (seg[2] === 'takeover' && method === 'POST') {
+        await db.update(schema.conversations).set({ botStatus: 'human' }).where(eq(schema.conversations.id, conv.id));
+        await db.update(schema.handoffTasks).set({ status: 'taken_over' })
+          .where(and(eq(schema.handoffTasks.conversationId, conv.id), eq(schema.handoffTasks.status, 'pending')));
+        return json({ ok: true, botStatus: 'human' });
+      }
+      if (seg[2] === 'resume' && method === 'POST') {
+        await db.update(schema.conversations).set({ botStatus: 'bot', stateJson: '{}' }).where(eq(schema.conversations.id, conv.id));
+        await db.update(schema.handoffTasks).set({ status: 'resolved', resolvedAt: nowISO() })
+          .where(and(eq(schema.handoffTasks.conversationId, conv.id), sql`${schema.handoffTasks.status} IN ('pending','taken_over')`));
+        return json({ ok: true, botStatus: 'bot' });
+      }
+    }
+
+    // ---- contacts ----
+    if (route === 'contacts/export' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      const contacts = await db.select().from(schema.contacts).where(eq(schema.contacts.storeId, storeId!));
+      const csv = ['name,phone,language,tags,notes,first_message,source,created_at',
+        ...contacts.map((c) => [c.name, c.phone, c.language, c.tags, c.notes, c.firstMessage, c.source, c.createdAt].map(csvEscape).join(','))].join('\n');
+      return new NextResponse(csv, { headers: { 'content-type': 'text/csv; charset=utf-8', 'content-disposition': 'attachment; filename="contacts.csv"' } });
+    }
+    if (route === 'contacts' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      const q = (req.nextUrl.searchParams.get('q') ?? '').toLowerCase();
+      const tag = req.nextUrl.searchParams.get('tag') ?? '';
+      let contacts = await db.select().from(schema.contacts).where(eq(schema.contacts.storeId, storeId!)).orderBy(desc(schema.contacts.createdAt));
+      if (q) contacts = contacts.filter((c) => `${c.name} ${c.phone} ${c.notes}`.toLowerCase().includes(q));
+      if (tag) contacts = contacts.filter((c) => (c.tags ?? '').split(',').map((s) => s.trim()).includes(tag));
+      return json({ contacts });
+    }
+    if (seg[0] === 'contacts' && seg[1] && method === 'PATCH') {
+      const e = needStore(); if (e) return e;
+      const b = await body(req);
+      const patch: Record<string, string> = {};
+      for (const k of ['notes', 'tags', 'name'] as const) if (b[k] !== undefined) patch[k] = str(b[k]).slice(0, 2000);
+      if (!Object.keys(patch).length) return err('Nothing to update');
+      await db.update(schema.contacts).set(patch)
+        .where(and(eq(schema.contacts.id, seg[1]), eq(schema.contacts.storeId, storeId!)));
+      const contact = (await db.select().from(schema.contacts)
+        .where(and(eq(schema.contacts.id, seg[1]), eq(schema.contacts.storeId, storeId!))).limit(1))[0];
+      return contact ? json({ contact }) : err('Contact not found', 404);
+    }
+
+    // ---- bookings ----
+    if (route === 'bookings' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      const bookings = await db.select().from(schema.bookings).where(eq(schema.bookings.storeId, storeId!))
+        .orderBy(desc(schema.bookings.date), desc(schema.bookings.time));
+      return json({ bookings });
+    }
+    if (route === 'bookings' && method === 'POST') {
+      const e = needStore(); if (e) return e;
+      const b = await body(req);
+      const service = str(b.service); const date = str(b.date); const time = str(b.time);
+      if (!service || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(time)) return err('service, date (YYYY-MM-DD) and time (HH:MM) are required');
+      const status = str(b.status, 'pending');
+      if (!['pending', 'confirmed', 'rejected', 'completed', 'cancelled'].includes(status)) return err('Invalid status');
+      const contactId = str(b.contactId) || null;
+      if (contactId) {
+        const owned = (await db.select({ id: schema.contacts.id }).from(schema.contacts)
+          .where(and(eq(schema.contacts.id, contactId), eq(schema.contacts.storeId, storeId!))).limit(1))[0];
+        if (!owned) return err('Contact not found', 404);
+      }
+      if (await slotTaken(db, storeId!, date, time, service)) return err('That slot is already booked', 409, 'SLOT_TAKEN');
+      const booking = {
+        id: uid(), storeId: storeId!, contactId, conversationId: null,
+        service: service.slice(0, 200), date, time, customerName: str(b.customerName ?? b.name).slice(0, 200), phone: str(b.phone).slice(0, 40),
+        status, notes: str(b.notes).slice(0, 2000), createdAt: nowISO(),
+      };
+      try { await db.insert(schema.bookings).values(booking); }
+      catch { return err('That slot is already booked', 409, 'SLOT_TAKEN'); }
+      return json({ booking }, 201);
+    }
+    if (seg[0] === 'bookings' && seg[1] && method === 'PATCH') {
+      const e = needStore(); if (e) return e;
+      const b = await body(req);
+      const existing = (await db.select().from(schema.bookings)
+        .where(and(eq(schema.bookings.id, seg[1]), eq(schema.bookings.storeId, storeId!))).limit(1))[0];
+      if (!existing) return err('Booking not found', 404);
+      const date = str(b.date, existing.date); const time = str(b.time, existing.time);
+      if ((date !== existing.date || time !== existing.time) &&
+          await slotTaken(db, storeId!, date, time, existing.service, existing.id)) {
+        return err('That slot is already booked', 409, 'SLOT_TAKEN');
+      }
+      const patch: Record<string, string> = { date, time };
+      if (b.status !== undefined) {
+        if (!['pending', 'confirmed', 'rejected', 'completed', 'cancelled'].includes(str(b.status))) return err('Invalid status');
+        patch.status = str(b.status);
+      }
+      if (b.notes !== undefined) patch.notes = str(b.notes);
+      await db.update(schema.bookings).set(patch).where(eq(schema.bookings.id, existing.id));
+      const booking = (await db.select().from(schema.bookings).where(eq(schema.bookings.id, existing.id)).limit(1))[0];
+      return json({ booking });
+    }
+
+    // ---- orders ----
+    if (route === 'orders' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      const orders = await db.select().from(schema.orders).where(eq(schema.orders.storeId, storeId!)).orderBy(desc(schema.orders.createdAt));
+      return json({ orders: orders.map((o) => ({ ...o, items: parseJson(o.itemsJson, []) })) });
+    }
+    if (route === 'orders' && method === 'POST') {
+      const e = needStore(); if (e) return e;
+      const b = await body(req);
+      const items = Array.isArray(b.items) ? b.items : parseJson(str(b.itemsJson), []);
+      const total = b.total !== undefined ? num(b.total)
+        : (items as { qty?: number; price?: number }[]).reduce((s, i) => s + (i.qty ?? 1) * (i.price ?? 0), 0);
+      const store = await getStore(db, storeId);
+      const order = {
+        id: uid(), storeId: storeId!, contactId: str(b.contactId) || null, conversationId: null,
+        itemsJson: JSON.stringify(items), total, currency: validCurrency(b.currency, store?.currency ?? 'USD'),
+        fulfillment: str(b.fulfillment, 'delivery') === 'pickup' ? 'pickup' : 'delivery', address: str(b.address).slice(0, 500),
+        status: ['new', 'paid', 'preparing', 'shipped', 'done', 'delivered', 'cancelled'].includes(str(b.status, 'new')) ? str(b.status, 'new') : 'new',
+        notes: str(b.notes), createdAt: nowISO(),
+      };
+      await db.insert(schema.orders).values(order);
+      return json({ order: { ...order, items } }, 201);
+    }
+    if (seg[0] === 'orders' && seg[1] && method === 'PATCH') {
+      const e = needStore(); if (e) return e;
+      const b = await body(req);
+      if (b.status !== undefined && !['new', 'paid', 'preparing', 'shipped', 'done', 'delivered', 'cancelled'].includes(str(b.status))) return err('Invalid status');
+      await db.update(schema.orders).set({ ...(b.status !== undefined ? { status: str(b.status) } : {}), ...(b.notes !== undefined ? { notes: str(b.notes) } : {}) })
+        .where(and(eq(schema.orders.id, seg[1]), eq(schema.orders.storeId, storeId!)));
+      const order = (await db.select().from(schema.orders)
+        .where(and(eq(schema.orders.id, seg[1]), eq(schema.orders.storeId, storeId!))).limit(1))[0];
+      return order ? json({ order: { ...order, items: parseJson(order.itemsJson, []) } }) : err('Order not found', 404);
+    }
+
+    // ---- products ----
+    if (route === 'products' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      return json({ products: await db.select().from(schema.products).where(eq(schema.products.storeId, storeId!)).orderBy(desc(schema.products.createdAt)) });
+    }
+    if (route === 'products' && method === 'POST') {
+      const e = needStore(); if (e) return e;
+      const b = await body(req);
+      if (!str(b.name).trim()) return err('name is required');
+      const store = await getStore(db, storeId);
+      const product = {
+        id: uid(), storeId: storeId!, name: str(b.name), description: str(b.description),
+        price: Math.max(0, num(b.price)), currency: validCurrency(b.currency, store?.currency ?? 'USD'), sku: str(b.sku).slice(0, 80),
+        category: str(b.category).slice(0, 80), imageUrl: str(b.imageUrl).slice(0, 1000), stock: Math.max(0, Math.round(num(b.stock))),
+        active: b.active === false || b.active === 0 ? 0 : 1, createdAt: nowISO(),
+      };
+      await db.insert(schema.products).values(product);
+      return json({ product }, 201);
+    }
+    if (seg[0] === 'products' && seg[1] && (method === 'PATCH' || method === 'DELETE')) {
+      const e = needStore(); if (e) return e;
+      if (method === 'DELETE') {
+        await db.delete(schema.products).where(and(eq(schema.products.id, seg[1]), eq(schema.products.storeId, storeId!)));
+        return json({ ok: true });
+      }
+      const b = await body(req);
+      const patch: Record<string, string | number> = {};
+      for (const k of ['name', 'description', 'sku', 'category', 'imageUrl'] as const) if (b[k] !== undefined) patch[k] = str(b[k]);
+      if (b.currency !== undefined) patch.currency = validCurrency(b.currency, 'USD');
+      if (b.price !== undefined) patch.price = Math.max(0, num(b.price));
+      if (b.stock !== undefined) patch.stock = Math.max(0, Math.round(num(b.stock)));
+      if (b.active !== undefined) patch.active = b.active === false || b.active === 0 ? 0 : 1;
+      if (patch.name !== undefined && !String(patch.name).trim()) return err('name cannot be empty');
+      if (!Object.keys(patch).length) return err('Nothing to update');
+      await db.update(schema.products).set(patch).where(and(eq(schema.products.id, seg[1]), eq(schema.products.storeId, storeId!)));
+      const product = (await db.select().from(schema.products)
+        .where(and(eq(schema.products.id, seg[1]), eq(schema.products.storeId, storeId!))).limit(1))[0];
+      return product ? json({ product }) : err('Product not found', 404);
+    }
+
+    // ---- knowledge base ----
+    if (route === 'kb' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      const [docs, chunks] = await Promise.all([
+        db.select().from(schema.kbDocs).where(eq(schema.kbDocs.storeId, storeId!)).orderBy(desc(schema.kbDocs.createdAt)),
+        db.select({ docId: schema.kbChunks.docId }).from(schema.kbChunks).where(eq(schema.kbChunks.storeId, storeId!)),
+      ]);
+      const counts = new Map<string, number>();
+      for (const c of chunks) counts.set(c.docId, (counts.get(c.docId) ?? 0) + 1);
+      return json({ docs: docs.map((d) => ({ id: d.id, title: d.title, sourceType: d.sourceType, fileName: d.fileName, status: d.status, content: d.content, chunkCount: counts.get(d.id) ?? 0, createdAt: d.createdAt })) });
+    }
+    if (route === 'kb' && method === 'POST') {
+      const e = needStore(); if (e) return e;
+      const ai = await getAIProvider(env);
+      let title = ''; let content = ''; let sourceType = 'paste'; let fileName = ''; let r2Key = ''; let status = 'ready';
+      if ((req.headers.get('content-type') ?? '').includes('multipart/form-data')) {
+        const form = await req.formData().catch(() => null);
+        const file = form?.get('file');
+        title = str(form?.get('title'));
+        if (!(file instanceof File)) return err('multipart upload requires a "file" field');
+        fileName = file.name; sourceType = sourceTypeFor(file.name, file.type);
+        title = title || file.name;
+        if (file.size > 10 * 1024 * 1024) return err('File too large (max 10 MB)', 413, 'FILE_TOO_LARGE');
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (env.MEDIA) { // archive original in R2 when bound
+          r2Key = `kb/${storeId}/${uid()}-${file.name}`;
+          await env.MEDIA.put(r2Key, bytes as unknown as ArrayBuffer, { httpMetadata: { contentType: file.type } }).catch((ex) => console.error('[r2]', ex));
+        }
+        const { bytesToBase64 } = await import('@/lib/util');
+        const ex = await extractText({ base64: bytesToBase64(bytes), mimeType: file.type, fileName: file.name, env });
+        content = ex.text; status = ex.ok && content.trim() ? 'ready' : 'error';
+        if (!ex.ok) console.error('[kb extract]', ex.error);
+      } else {
+        const b = await body(req);
+        title = str(b.title).trim().slice(0, 200); content = str(b.content).slice(0, 500_000);
+        if (!title || !content.trim()) return err('title and content are required');
+      }
+      const doc = { id: uid(), storeId: storeId!, title, sourceType, fileName, r2Key, content, status, createdAt: nowISO() };
+      await db.insert(schema.kbDocs).values(doc);
+      const chunkCount = status === 'ready' ? await indexDocument(db, storeId!, doc.id, content, ai) : 0;
+      return json({ doc: { id: doc.id, title, sourceType, fileName, status, content, chunkCount, createdAt: doc.createdAt } }, 201);
+    }
+    if (seg[0] === 'kb' && seg[1] && (method === 'PATCH' || method === 'DELETE')) {
+      const e = needStore(); if (e) return e;
+      const doc = (await db.select().from(schema.kbDocs)
+        .where(and(eq(schema.kbDocs.id, seg[1]), eq(schema.kbDocs.storeId, storeId!))).limit(1))[0];
+      if (!doc) return err('Document not found', 404);
+      if (method === 'DELETE') {
+        await db.delete(schema.kbChunks).where(eq(schema.kbChunks.docId, doc.id));
+        await db.delete(schema.kbDocs).where(eq(schema.kbDocs.id, doc.id));
+        if (env.MEDIA && doc.r2Key) await env.MEDIA.delete(doc.r2Key).catch(() => null);
+        return json({ ok: true });
+      }
+      const b = await body(req);
+      const title = str(b.title, doc.title); const content = b.content !== undefined ? str(b.content) : doc.content;
+      await db.update(schema.kbDocs).set({ title, content, status: content.trim() ? 'ready' : 'error' }).where(eq(schema.kbDocs.id, doc.id));
+      const chunkCount = await indexDocument(db, storeId!, doc.id, content, await getAIProvider(env));
+      return json({ doc: { id: doc.id, title, sourceType: doc.sourceType, fileName: doc.fileName, status: content.trim() ? 'ready' : 'error', content, chunkCount, createdAt: doc.createdAt } });
+    }
+
+    // ---- templates ----
+    if (route === 'templates' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      return json({ templates: await db.select().from(schema.templates).where(eq(schema.templates.storeId, storeId!)).orderBy(desc(schema.templates.createdAt)) });
+    }
+    if (route === 'templates' && method === 'POST') {
+      const e = needStore(); if (e) return e;
+      const b = await body(req);
+      const name = str(b.name).toLowerCase().replace(/[^a-z0-9_]/g, '_');
+      if (!name || !str(b.body)) return err('name and body are required');
+      const category = str(b.category, 'UTILITY').toUpperCase();
+      const template = {
+        id: uid(), storeId: storeId!, name,
+        category: ['MARKETING', 'UTILITY', 'AUTHENTICATION'].includes(category) ? category : 'UTILITY',
+        language: validLanguage(b.language, 'en'), body: str(b.body).slice(0, 1024), status: 'draft', metaTemplateId: '', createdAt: nowISO(),
+      };
+      await db.insert(schema.templates).values(template);
+      return json({ template }, 201);
+    }
+    if (seg[0] === 'templates' && seg[1]) {
+      const e = needStore(); if (e) return e;
+      const tpl = (await db.select().from(schema.templates)
+        .where(and(eq(schema.templates.id, seg[1]), eq(schema.templates.storeId, storeId!))).limit(1))[0];
+      if (!tpl) return err('Template not found', 404);
+      if (seg[2] === 'submit' && method === 'POST') {
+        const cfg = whatsappConfig(env);
+        let metaTemplateId = tpl.metaTemplateId; let demo = true; let note = 'Demo mode: marked pending locally. Add WHATSAPP_TOKEN + WHATSAPP_BUSINESS_ACCOUNT_ID to submit to Meta.';
+        if (cfg.token && cfg.wabaId) {
+          demo = false;
+          const res = await fetch(`https://graph.facebook.com/v21.0/${cfg.wabaId}/message_templates`, {
+            method: 'POST', headers: { authorization: `Bearer ${cfg.token}`, 'content-type': 'application/json' },
+            body: JSON.stringify({ name: tpl.name, category: tpl.category, language: tpl.language, components: [{ type: 'BODY', text: tpl.body }] }),
+          });
+          const data = (await res.json().catch(() => ({}))) as { id?: string; status?: string; error?: { message?: string } };
+          if (!res.ok) return err(data.error?.message || 'Meta template submission failed', 502, 'META_ERROR');
+          metaTemplateId = data.id ?? ''; note = `Submitted to Meta (status: ${data.status ?? 'PENDING'}). Approval usually takes minutes to 24h.`;
+        }
+        await db.update(schema.templates).set({ status: 'pending', metaTemplateId }).where(eq(schema.templates.id, tpl.id));
+        return json({ template: { ...tpl, status: 'pending', metaTemplateId }, demo, note });
+      }
+      if (method === 'DELETE') { await db.delete(schema.templates).where(eq(schema.templates.id, tpl.id)); return json({ ok: true }); }
+      if (method === 'PATCH') {
+        const b = await body(req);
+        const patch: Record<string, string> = {};
+        // NOTE: status is deliberately NOT patchable — a template becomes
+        // approved only via Meta (submit), never by the owner marking it so.
+        for (const k of ['name', 'body'] as const) if (b[k] !== undefined) patch[k] = str(b[k]).slice(0, 1024);
+        if (b.category !== undefined) {
+          const c = str(b.category).toUpperCase();
+          if (['MARKETING', 'UTILITY', 'AUTHENTICATION'].includes(c)) patch.category = c;
+        }
+        if (b.language !== undefined) patch.language = validLanguage(b.language, tpl.language);
+        if (!Object.keys(patch).length) return err('Nothing to update');
+        if ((patch.name !== undefined || patch.body !== undefined) && tpl.status !== 'draft') patch.status = 'draft';
+        await db.update(schema.templates).set(patch).where(eq(schema.templates.id, tpl.id));
+        const template = (await db.select().from(schema.templates).where(eq(schema.templates.id, tpl.id)).limit(1))[0];
+        return json({ template });
+      }
+    }
+
+    // ---- settings ----
+    if (route === 'settings' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      const store = await getStore(db, storeId);
+      if (!store) return err('Store not found', 404);
+      return json({ store: publicStore(store), onboarding: await onboarding(db, env, store), settings: { ...parseSettings(store.settingsJson), botOn: !!store.botOn, voiceReply: !!store.voiceReply, ownerWhatsapp: store.ownerWhatsapp, ownerEmail: store.ownerEmail, notifyWhatsapp: !!store.notifyWhatsapp, notifyEmail: !!store.notifyEmail } });
+    }
+    if (route === 'settings' && method === 'PATCH') {
+      const e = needStore(); if (e) return e;
+      const store = await getStore(db, storeId);
+      if (!store) return err('Store not found', 404);
+      const b = await body(req);
+      const patch: Record<string, string | number> = {};
+      for (const k of ['name', 'logoUrl', 'storeType', 'description', 'ownerWhatsapp', 'ownerEmail', 'whatsappPhoneNumberId'] as const) {
+        if (b[k] !== undefined) patch[k] = str(b[k]).slice(0, 1000);
+      }
+      // Any country/currency/timezone/language — format-validated only.
+      if (b.country !== undefined) patch.country = validCountry(b.country, store.country);
+      if (b.currency !== undefined) patch.currency = validCurrency(b.currency, store.currency);
+      if (b.timezone !== undefined) patch.timezone = validTimezone(b.timezone, store.timezone);
+      if (b.language !== undefined) patch.language = validLanguage(b.language, store.language);
+      if (patch.whatsappPhoneNumberId && patch.whatsappPhoneNumberId !== store.whatsappPhoneNumberId) {
+        const clash = (await db.select({ id: schema.stores.id }).from(schema.stores)
+          .where(eq(schema.stores.whatsappPhoneNumberId, String(patch.whatsappPhoneNumberId))).limit(1))[0];
+        if (clash && clash.id !== store.id) return err('That WhatsApp phone number ID is already connected to another store', 409, 'PHONE_ID_TAKEN');
+      }
+      for (const k of ['botOn', 'voiceReply', 'notifyWhatsapp', 'notifyEmail'] as const) {
+        if (b[k] !== undefined) patch[k] = b[k] ? 1 : 0;
+      }
+      const current = parseSettings(store.settingsJson);
+      const incoming = (b.settings && typeof b.settings === 'object' ? b.settings : b) as Record<string, unknown>;
+      const merged = { ...current };
+      if (incoming.bookingServices !== undefined) {
+        merged.bookingServices = Array.isArray(incoming.bookingServices)
+          ? incoming.bookingServices.map((x) => (typeof x === 'string' ? x : str((x as { name?: unknown })?.name)).trim().slice(0, 100)).filter(Boolean).slice(0, 50)
+          : current.bookingServices;
+      }
+      if (incoming.workingHours !== undefined && incoming.workingHours && typeof incoming.workingHours === 'object') {
+        merged.workingHours = incoming.workingHours as typeof merged.workingHours;
+      }
+      if (incoming.welcome !== undefined) merged.welcome = str(incoming.welcome).slice(0, 1000);
+      if (incoming.handoffThreshold !== undefined) {
+        merged.handoffThreshold = Math.min(1, Math.max(0, num(incoming.handoffThreshold, current.handoffThreshold)));
+      }
+      patch.settingsJson = JSON.stringify(merged);
+      await db.update(schema.stores).set(patch).where(eq(schema.stores.id, store.id));
+      const updated = await getStore(db, storeId);
+      return json({ store: publicStore(updated!), onboarding: await onboarding(db, env, updated), settings: { ...merged, botOn: !!updated!.botOn, voiceReply: !!updated!.voiceReply, ownerWhatsapp: updated!.ownerWhatsapp, ownerEmail: updated!.ownerEmail, notifyWhatsapp: !!updated!.notifyWhatsapp, notifyEmail: !!updated!.notifyEmail } });
+    }
+
+    // ---- tickets ----
+    if (route === 'tickets' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      return json({ tickets: await db.select().from(schema.supportTickets).where(eq(schema.supportTickets.storeId, storeId!)).orderBy(desc(schema.supportTickets.createdAt)) });
+    }
+    if (seg[0] === 'tickets' && seg[1] && method === 'PATCH') {
+      const e = needStore(); if (e) return e;
+      const b = await body(req);
+      if (b.status !== undefined && !['open', 'in_progress', 'resolved', 'closed'].includes(str(b.status))) return err('Invalid status');
+      if (b.status !== undefined) await db.update(schema.supportTickets).set({ status: str(b.status) })
+        .where(and(eq(schema.supportTickets.id, seg[1]), eq(schema.supportTickets.storeId, storeId!)));
+      const ticket = (await db.select().from(schema.supportTickets)
+        .where(and(eq(schema.supportTickets.id, seg[1]), eq(schema.supportTickets.storeId, storeId!))).limit(1))[0];
+      return ticket ? json({ ticket }) : err('Ticket not found', 404);
+    }
+
+    // ---- billing ----
+    if (route === 'billing' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      const store = await getStore(db, storeId);
+      const usage = (await db.select().from(schema.usageCounters)
+        .where(and(eq(schema.usageCounters.storeId, storeId!), eq(schema.usageCounters.month, monthKey()))).limit(1))[0];
+      return json({
+        plan: store?.plan ?? 'starter', currency: 'USD', storeCurrency: store?.currency ?? 'USD',
+        note: 'Siyola plans are billed in USD. Your store can sell in any currency you choose in Settings.',
+        plans: [
+          { id: 'starter', name: 'Starter', price: 19, currency: 'USD', interval: 'month', features: ['1 WhatsApp number', 'Booking + catalog bot in any language', '1,000 free service conversations/mo', 'KB (10 docs)', 'Email support'] },
+          { id: 'pro', name: 'Pro', price: 39, currency: 'USD', interval: 'month', features: ['Everything in Starter', 'Voice notes + voice replies', 'Unlimited KB docs', 'Templates + reminders', 'Priority support'] },
+        ],
+        usage: { month: monthKey(), serviceMessages: usage?.serviceMessages ?? 0, templateMessages: usage?.templateMessages ?? 0, freeLimit: 1000 },
+      });
+    }
+
+    // ---- admin (super_admin only) ----
+    if (route === 'admin/stores' && method === 'GET') {
+      if (user.role !== 'super_admin') return err('Super admin only', 403, 'FORBIDDEN');
+      const stores = await db.select().from(schema.stores).orderBy(desc(schema.stores.createdAt));
+      const out = [];
+      for (const s of stores) {
+        const [b, c, v] = await Promise.all([
+          db.select({ id: schema.bookings.id }).from(schema.bookings).where(eq(schema.bookings.storeId, s.id)),
+          db.select({ id: schema.contacts.id }).from(schema.contacts).where(eq(schema.contacts.storeId, s.id)),
+          db.select({ id: schema.conversations.id }).from(schema.conversations).where(eq(schema.conversations.storeId, s.id)),
+        ]);
+        out.push({ id: s.id, name: s.name, country: s.country, currency: s.currency, plan: s.plan, botOn: !!s.botOn, bookings: b.length, leads: c.length, conversations: v.length, createdAt: s.createdAt });
+      }
+      return json({ stores: out });
+    }
+    if (seg[0] === 'admin' && seg[1] === 'stores' && seg[2] && method === 'PATCH') {
+      if (user.role !== 'super_admin') return err('Super admin only', 403, 'FORBIDDEN');
+      const b = await body(req);
+      const patch: Record<string, string | number> = {};
+      if (b.plan !== undefined) {
+        if (!['starter', 'pro'].includes(str(b.plan))) return err('Invalid plan');
+        patch.plan = str(b.plan);
+      }
+      if (b.botOn !== undefined) patch.botOn = b.botOn ? 1 : 0;
+      await db.update(schema.stores).set(patch).where(eq(schema.stores.id, seg[2]));
+      const store = await getStore(db, seg[2]);
+      return store ? json({ store: publicStore(store) }) : err('Store not found', 404);
+    }
+
+    // ---- simulator ----
+    if (route === 'simulator/reset' && method === 'POST') {
+      // Clean new test conversation for the same phone: bot back on,
+      // flow state cleared, pending handoffs resolved. Fixes the stuck
+      // simulator after a handoff/cancel test.
+      const e = needStore(); if (e) return e;
+      const b = await body(req);
+      const phone = str(b.phone);
+      if (!phone) return err('phone is required');
+      const contact = (await db.select().from(schema.contacts)
+        .where(and(eq(schema.contacts.storeId, storeId!), eq(schema.contacts.phone, phone))).limit(1))[0];
+      if (contact) {
+        const conv = (await db.select().from(schema.conversations)
+          .where(and(eq(schema.conversations.storeId, storeId!), eq(schema.conversations.contactId, contact.id))).limit(1))[0];
+        if (conv) {
+          await db.update(schema.conversations).set({ botStatus: 'bot', stateJson: '{}', unread: 0 })
+            .where(eq(schema.conversations.id, conv.id));
+          await db.update(schema.handoffTasks).set({ status: 'resolved', resolvedAt: nowISO() })
+            .where(and(eq(schema.handoffTasks.conversationId, conv.id), eq(schema.handoffTasks.status, 'pending')));
+        }
+      }
+      return json({ ok: true, botStatus: 'bot' });
+    }
+    if (route === 'simulator/message' && method === 'POST') {
+      const e = needStore(); if (e) return e;
+      if (rateLimited(`simulator:${user.id}`, 120, 60 * 60 * 1000)) {
+        return err('Simulator rate limit reached. Try again later.', 429, 'RATE_LIMITED');
+      }
+      const b = await body(req);
+      if (str(b.body).length > 8000 || str(b.base64).length > 14_000_000) {
+        return err('Message or attachment too large', 413, 'TOO_LARGE');
+      }
+      const store = await getStore(db, storeId);
+      if (!store) return err('Store not found', 404);
+      const sessionId = str(b.sessionId) || uid();
+      const phone = str(b.phone) || `sim-${sessionId}`;
+      let contact = (await db.select().from(schema.contacts)
+        .where(and(eq(schema.contacts.storeId, storeId!), eq(schema.contacts.phone, phone))).limit(1))[0];
+      if (!contact) {
+        contact = { id: uid(), storeId: storeId!, name: str(b.name, 'Simulator Customer').slice(0, 120), phone, language: store.language || 'en', firstMessage: '', source: 'simulator', tags: 'simulator', notes: '', createdAt: nowISO() };
+        await db.insert(schema.contacts).values(contact);
+      }
+      let conversation = (await db.select().from(schema.conversations)
+        .where(and(eq(schema.conversations.storeId, storeId!), eq(schema.conversations.contactId, contact.id))).limit(1))[0];
+      if (!conversation) {
+        conversation = { id: uid(), storeId: storeId!, contactId: contact.id, botStatus: 'bot', stateJson: '{}', lastCustomerMessageAt: null, lastMessageAt: null, unread: 0, createdAt: nowISO() };
+        await db.insert(schema.conversations).values(conversation);
+      }
+      const type = (['text', 'image', 'audio', 'pdf'].includes(str(b.type)) ? str(b.type) : 'text') as 'text' | 'image' | 'audio' | 'pdf';
+      let transcript: string | undefined; let textBody = str(b.body);
+      if (type === 'audio') {
+        if (str(b.base64)) {
+          const ai = await getAIProvider(env);
+          const tr = await ai.transcribe(str(b.base64), str(b.mimeType, 'audio/ogg')).catch(() => ({ ok: false } as const));
+          transcript = tr.ok && tr.text ? tr.text : (textBody || '[demo voice note]');
+        } else transcript = textBody || '[demo voice note]';
+        textBody = transcript;
+      }
+      const result = await processIncoming(db, env, {
+        store, contact, conversation, type, body: textBody,
+        mediaBase64: str(b.base64) || undefined, mimeType: str(b.mimeType) || undefined,
+        fileName: str(b.fileName) || undefined, wasAudio: type === 'audio', transcript, channel: 'simulator',
+      });
+      return json({
+        sessionId, conversationId: conversation.id,
+        replies: result.replies.map((r) => ({ type: r.type, body: r.body, ...(r.audioBase64 ? { audioBase64: r.audioBase64, mimeType: r.mimeType } : {}) })),
+        botStatus: result.botStatus, confidence: result.confidence, intent: result.intent, language: result.language,
+      });
+    }
+
+    return err(`No such endpoint: ${method} /api/${route}`, 404, 'NOT_FOUND');
+  } catch (e) {
+    console.error('[api]', method, route, e);
+    return err('Internal error', 500, 'INTERNAL');
+  }
+}
+
+function publicStore(store: typeof schema.stores.$inferSelect) {
+  return { ...store, botOn: !!store.botOn, voiceReply: !!store.voiceReply, notifyWhatsapp: !!store.notifyWhatsapp, notifyEmail: !!store.notifyEmail, settings: parseSettings(store.settingsJson) };
+}
+async function slotTaken(db: DB, storeId: string, date: string, time: string, service: string, excludeId?: string): Promise<boolean> {
+  const rows = await db.select().from(schema.bookings).where(and(
+    eq(schema.bookings.storeId, storeId), eq(schema.bookings.date, date),
+    eq(schema.bookings.time, time), eq(schema.bookings.service, service)));
+  return rows.some((r) => r.id !== excludeId && (r.status === 'pending' || r.status === 'confirmed'));
+}
+void base64ToBytes; void (null as unknown as Ctx);

@@ -1,0 +1,39 @@
+# Local wrangler/OpenNext preview: copy to .dev.vars and fill in your own values.
+# Cloudflare production: use `wrangler secret put NAME` for every secret below
+# (never commit real values; .env* / .dev.vars* are git-ignored).
+#
+# REQUIRED in production (public deploy):
+#   NEXTAUTH_SECRET      long random string, e.g. `openssl rand -base64 32`.
+#                        There is NO hardcoded fallback in production: without
+#                        it, sign-in is disabled and an error is logged.
+#   NEXTAUTH_URL         your public URL, e.g. https://your-app.workers.dev
+# Demo accounts (only seeded when DEMO_MODE=true):
+#   DEMO_OWNER_PASSWORD  password for the demo store owner login
+#   DEMO_ADMIN_PASSWORD  password for the demo super-admin login
+#                        Set BOTH to strong values before any public deploy.
+#                        If unset, demo logins only work on localhost with the
+#                        well-known local defaults; on a public URL the demo
+#                        users are created with unguessable random passwords
+#                        until you set these and redeploy/restart.
+NEXTAUTH_SECRET=
+NEXTAUTH_URL=http://localhost:3000
+DEMO_MODE=true
+DEMO_OWNER_PASSWORD=
+DEMO_ADMIN_PASSWORD=
+# WhatsApp (Meta Cloud API) — leave empty for demo/simulator-only mode.
+WHATSAPP_TOKEN=
+WHATSAPP_PHONE_NUMBER_ID=
+WHATSAPP_VERIFY_TOKEN=
+APP_SECRET=
+WHATSAPP_BUSINESS_ACCOUNT_ID=
+# AI — with a Gemini key the bot replies in the customer's exact language
+# and dialect (any language); without it, canned flow text covers
+# en/ar/fr/es and falls back to English for other languages.
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-3.6-flash
+OPENAI_API_KEY=
+# Optional owner-alert email (Resend). Without it, alerts are log-only.
+RESEND_API_KEY=
+EMAIL_FROM=
+# Booking-reminder cron endpoint secret (required outside localhost).
+CRON_SECRET=

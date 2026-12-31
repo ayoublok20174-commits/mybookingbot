@@ -1,0 +1,16 @@
+node_modules
+.next
+.open-next
+.wrangler
+*.log
+.DS_Store
+*.zip
+# Secrets / local env — never commit real values.
+.env
+.env.*
+.dev.vars
+.dev.vars.*
+# ...but the placeholder templates ARE tracked:
+!.env.example
+!.dev.vars.example
+*.tsbuildinfo

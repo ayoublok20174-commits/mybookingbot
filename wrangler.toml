@@ -1,0 +1,42 @@
+# Siyola — WhatsApp bookings & sales for your business.
+# Runs on Cloudflare Workers (via OpenNext) with D1 + Queues. Free-tier friendly.
+name = "siyola"
+main = ".open-next/worker.js"
+compatibility_date = "2024-12-30"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = ".open-next/assets"
+binding = "ASSETS"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "siyola-db"
+database_id = "0baa1321-7c71-47f6-9e72-3851b1fdce88"
+migrations_dir = "migrations"
+
+# R2 media/KB files. Enable R2 in the Cloudflare dashboard first, then:
+#   npx wrangler r2 bucket create siyola-media
+# and uncomment the two lines below. The app works without R2 (demo mode);
+# uploaded files are then processed in memory instead of stored.
+# [[r2_buckets]]
+# binding = "MEDIA"
+# bucket_name = "siyola-media"
+
+# Queue for outbound WhatsApp sends. Create: npx wrangler queues create siyola-sends
+# The app falls back to synchronous sending if this binding is absent.
+[[queues.producers]]
+binding = "SEND_QUEUE"
+queue = "siyola-sends"
+
+# Booking reminders (1 day + 2 hours before) run hourly via Cron Trigger.
+[triggers]
+crons = ["0 * * * *"]
+
+[vars]
+DEMO_MODE = "true"
+NEXTAUTH_URL = "https://siyola.ayoublok20174.workers.dev"
+# Secrets are set with `wrangler secret put <NAME>` (never commit them):
+# NEXTAUTH_SECRET, CRON_SECRET, DEMO_OWNER_PASSWORD, DEMO_ADMIN_PASSWORD,
+# WHATSAPP_TOKEN, WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_VERIFY_TOKEN, APP_SECRET,
+# GEMINI_API_KEY, OPENAI_API_KEY (last six only needed to go live for real).
