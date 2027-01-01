@@ -23,6 +23,10 @@ export default function WhatsAppSettingsPage() {
   const [userId, setUserId] = React.useState('');
   const [f, setF] = React.useState({ phoneNumberId: '', accessToken: '', verifyToken: '', appSecret: '', whatsappNumber: '' });
   const set = (k: keyof typeof f, v: string) => setF((x) => ({ ...x, [k]: v }));
+  const [wabaId, setWabaId] = React.useState('');
+  const [testTo, setTestTo] = React.useState('');
+  const [testSteps, setTestSteps] = React.useState<any[] | null>(null);
+  const [testing, setTesting] = React.useState(false);
 
   const load = React.useCallback(async () => {
     setLoading(true); setError(null);
@@ -162,6 +166,42 @@ export default function WhatsAppSettingsPage() {
             <Button onClick={connect} disabled={busy}><PlugZap /> {busy ? 'Connecting…' : connected ? 'Save changes' : 'Connect'}</Button>
             {connected && <Button variant="outline" onClick={disconnect} disabled={busy}><Trash2 /> Disconnect</Button>}
           </div>
+        </CardContent>
+      </Card>
+
+      <Card>
+        <CardHeader>
+          <CardTitle>🧪 One-click live test (safe form)</CardTitle>
+          <CardDescription>
+            Your Access Token and App Secret are already saved securely above — never paste them in chat.
+            Fill only these two non-secret fields and Siyola tests everything itself:
+            it subscribes your app and sends a real reply to your WhatsApp.
+          </CardDescription>
+        </CardHeader>
+        <CardContent className="space-y-4">
+          <div className="space-y-1.5">
+            <Label htmlFor="waba-id">WhatsApp Business Account ID</Label>
+            <Input id="waba-id" inputMode="numeric" placeholder="e.g. 123456789012345" value={wabaId} onChange={(e) => setWabaId(e.target.value)} />
+            <p className="text-xs text-slate-500">Meta → WhatsApp → API Setup shows it as “WhatsApp Business Account ID”, or Business Settings → WhatsApp Accounts. It is an ID, not a secret.</p>
+          </div>
+          <div className="space-y-1.5">
+            <Label>Your personal WhatsApp number (to receive the test reply)</Label>
+            <PhoneInput value={testTo} onChange={setTestTo} />
+          </div>
+          <Button disabled={testing || !connected} onClick={async () => {
+            setTesting(true); setTestSteps(null);
+            try {
+              const r = await api<any>('/api/whatsapp-live-test', { method: 'POST', json: { wabaId, to: testTo } });
+              setTestSteps(r.steps ?? []);
+            } catch (e) { setTestSteps([{ step: 'Live test', ok: false, detail: e instanceof Error ? e.message : 'Failed' }]); }
+            finally { setTesting(false); }
+          }}>{testing ? 'Testing…' : '▶ Run live test now'}</Button>
+          {testSteps && (
+            <div className="space-y-1.5 rounded-lg bg-slate-50 p-3 text-sm">
+              {testSteps.map((x: any, i: number) => <p key={i}>{x.ok ? '✅' : '❌'} <b>{x.step}:</b> {x.detail}</p>)}
+              <p className="pt-1 text-slate-600">Then reply “salam” to your bot number and open <a className="underline" href="/dashboard/webhook-logs">Webhook Logs</a> — you will see Received → Replied.</p>
+            </div>
+          )}
         </CardContent>
       </Card>
 

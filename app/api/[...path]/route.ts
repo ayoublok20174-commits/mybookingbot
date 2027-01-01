@@ -598,7 +598,7 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       }
       // 4) Subscribe app to the WhatsApp Business Account.
       // Find the WABA id through every route Meta allows with this token.
-      let wabaId = '';
+      let wabaId = String(parseSettings(storeRow!.settingsJson).wabaId ?? '').replace(/\D/g, '');
       const tried: string[] = [];
       if (appId && creds.appSecret) {
         const dbg = await graph(`debug_token?input_token=${encodeURIComponent(creds.accessToken)}&access_token=${encodeURIComponent(`${appId}|${creds.appSecret}`)}`);
@@ -634,6 +634,43 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
         id: uid(), storeId: storeId!, phoneNumberId: storeRow!.whatsappPhoneNumberId ?? '', fromNumber: '',
         status: steps.every((x) => x.ok) ? 'verify_ok' : 'no_reply',
         reason: 'Auto-repair: ' + steps.map((x) => `${x.step}: ${x.ok ? 'OK' : 'FAILED'}`).join(' · '),
+        createdAt: nowISO(),
+      }).catch(() => {});
+      return json({ steps });
+    }
+
+    // ---- One-click live test (safe form in dashboard; uses saved credentials) ----
+    if (route === 'whatsapp-live-test' && method === 'POST') {
+      const e = needStore(); if (e) return e;
+      const body = await req.json().catch(() => ({})) as any;
+      const wabaId = str(body.wabaId).replace(/\D/g, '');
+      const to = str(body.to).replace(/[^+\d]/g, '');
+      const storeRow = (await db.select().from(schema.stores).where(eq(schema.stores.id, storeId!)).limit(1))[0];
+      const { getWhatsAppCredentials } = await import('@/lib/whatsapp-credentials');
+      const creds = storeRow?.whatsappPhoneNumberId ? await getWhatsAppCredentials(env, storeRow.whatsappPhoneNumberId ?? '') : null;
+      if (!creds || !storeRow) return err('Connect WhatsApp first above.', 400, 'NOT_CONNECTED');
+      const steps: { step: string; ok: boolean; detail: string }[] = [];
+      const auth = { authorization: `Bearer ${creds.accessToken}` };
+      if (wabaId) {
+        const r = await fetch(`https://graph.facebook.com/v21.0/${wabaId}/subscribed_apps`, { method: 'POST', headers: auth });
+        const d = (await r.json().catch(() => ({}))) as any;
+        steps.push({ step: 'Subscribe app to WhatsApp account', ok: r.ok, detail: r.ok ? `Subscribed to account ${wabaId}` : `Meta refused: ${d?.error?.message ?? r.status}` });
+        const settings = parseSettings(storeRow.settingsJson); settings.wabaId = wabaId;
+        await db.update(schema.stores).set({ settingsJson: JSON.stringify(settings) }).where(eq(schema.stores.id, storeId!)).catch(() => {});
+      }
+      if (to) {
+        const { sendText, sendTemplate } = await import('@/lib/whatsapp');
+        const r = await sendText(db, env, storeRow, to, 'Salam! ✅ This is your Siyola bot replying on real WhatsApp. Now send me a message and I will answer you.', { skipWindowCheck: true });
+        if (r.ok) steps.push({ step: 'Send test reply to your WhatsApp', ok: true, detail: `Sent to ${to} — check your WhatsApp now` });
+        else {
+          const t = await sendTemplate(db, env, storeRow, to, 'hello_world', [], 'en_US');
+          steps.push({ step: 'Send test reply to your WhatsApp', ok: t.ok, detail: t.ok ? `Template sent to ${to} — check your WhatsApp, then reply "salam"` : `Meta refused: ${r.error ?? t.error ?? 'unknown'} (is your number in the Meta recipient list?)` });
+        }
+      }
+      await db.insert(schema.webhookLogs).values({
+        id: uid(), storeId: storeId!, phoneNumberId: storeRow.whatsappPhoneNumberId ?? '', fromNumber: to,
+        status: steps.length && steps.every((x) => x.ok) ? 'replied' : 'send_failed',
+        reason: 'Live test: ' + steps.map((x) => `${x.step}: ${x.ok ? 'OK' : 'FAILED'}`).join(' · '),
         createdAt: nowISO(),
       }).catch(() => {});
       return json({ steps });
