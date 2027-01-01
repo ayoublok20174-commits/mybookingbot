@@ -70,10 +70,11 @@ export default function WhatsAppSettingsPage() {
         if (tested?.displayPhoneNumber && !f.whatsappNumber.trim()) set('whatsappNumber', tested.displayPhoneNumber);
       }
       // 2) Save to YOUR store in Supabase only (Row Level Security: only you can see/edit it).
-      const row: Record<string, unknown> = {
-        store_id: storeId, user_id: userId, phone_number_id: phoneNumberId,
-        whatsapp_number: whatsappNumber, connected_at: new Date().toISOString(), updated_at: new Date().toISOString(),
-      };
+      // Update only what changed: empty token/secret fields keep the saved values.
+      const row: Record<string, unknown> = connected
+        ? { phone_number_id: phoneNumberId, whatsapp_number: whatsappNumber, updated_at: new Date().toISOString() }
+        : { store_id: storeId, user_id: userId, phone_number_id: phoneNumberId,
+            whatsapp_number: whatsappNumber, connected_at: new Date().toISOString(), updated_at: new Date().toISOString() };
       if (f.accessToken.trim()) row.access_token = f.accessToken.trim();
       if (f.verifyToken.trim()) row.verify_token = f.verifyToken.trim();
       if (f.appSecret.trim()) row.app_secret = f.appSecret.trim();
