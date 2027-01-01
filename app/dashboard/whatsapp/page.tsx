@@ -74,15 +74,12 @@ export default function WhatsAppSettingsPage() {
       if (f.accessToken.trim()) row.access_token = f.accessToken.trim();
       if (f.verifyToken.trim()) row.verify_token = f.verifyToken.trim();
       if (f.appSecret.trim()) row.app_secret = f.appSecret.trim();
-      if (connected && !f.accessToken.trim()) {
-        const { error: ue } = await supabase.from('whatsapp_settings').update(row).eq('user_id', userId);
-        if (ue) throw new Error(ue.message);
-      } else {
-        const { error: ue } = await supabase.from('whatsapp_settings').upsert(row, { onConflict: 'store_id' });
-        if (ue) throw new Error(ue.message.includes('duplicate') || ue.message.includes('unique')
-          ? 'That Phone Number ID or WhatsApp number is already connected to another store.'
-          : ue.message);
-      }
+      const { error: ue } = connected
+        ? await supabase.from('whatsapp_settings').update(row).eq('user_id', userId)
+        : await supabase.from('whatsapp_settings').insert(row);
+      if (ue) throw new Error(ue.message.includes('duplicate') || ue.message.includes('unique')
+        ? 'That Phone Number ID or WhatsApp number is already connected to another store.'
+        : ue.message);
       await supabase.from('stores').update({ whatsapp_number: whatsappNumber }).eq('id', storeId);
       // 3) Link routing so incoming messages reach YOUR bot (your Teach data + Products).
       await api('/api/settings', { method: 'PATCH', json: { whatsappPhoneNumberId: phoneNumberId, ownerWhatsapp: whatsappNumber } });
