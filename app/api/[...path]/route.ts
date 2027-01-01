@@ -182,10 +182,28 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       // 1) Discover + subscribe WABA
       let wabaId = String(parseSettings(storeRow.settingsJson).wabaId ?? '').replace(/\D/g, '');
       if (!wabaId) { const f = await discoverWaba(env, { ...creds, phoneNumberId } as any); wabaId = f.wabaId; steps.push({ step: 'Find WABA ID', ok: !!wabaId, detail: wabaId || f.tried.join(' · ') }); }
+      const givenWaba = str(b.wabaId).replace(/\D/g, '');
+      if (givenWaba) wabaId = givenWaba;
       if (wabaId) {
-        const r = await fetch(`https://graph.facebook.com/v21.0/${wabaId}/subscribed_apps`, { method: 'POST', headers: auth });
-        const d = (await r.json().catch(() => ({}))) as any;
-        steps.push({ step: 'App subscribed to WhatsApp account', ok: r.ok, detail: r.ok ? `Subscribed to ${wabaId}` : `Meta refused: ${d?.error?.message ?? r.status}` });
+        // Try every documented form of the subscription call until Meta accepts one.
+        const attempts: { name: string; init: RequestInit }[] = [
+          { name: 'plain', init: { method: 'POST', headers: auth } },
+          { name: 'subscribed_fields', init: { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ subscribed_fields: ['messages'] }) } },
+          { name: 'form subscribed_fields', init: { method: 'POST', headers: { ...auth, 'content-type': 'application/x-www-form-urlencoded' }, body: 'subscribed_fields=messages' } },
+          { name: 'override callback', init: { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ override_callback_uri: 'https://siyola.ayoublok20174.workers.dev/api/whatsapp/webhook', verify_token: creds.verifyToken }) } },
+        ];
+        let subOk = false; const details: string[] = [];
+        for (const a of attempts) {
+          const r = await fetch(`https://graph.facebook.com/v21.0/${wabaId}/subscribed_apps`, a.init);
+          const d = (await r.json().catch(() => ({}))) as any;
+          details.push(`${a.name}: ${r.ok ? 'OK' : (d?.error?.message ?? r.status) + (d?.error?.error_subcode ? ' subcode ' + d.error.error_subcode : '') + (d?.error?.error_user_msg ? ' — ' + d.error.error_user_msg : '')}`);
+          if (r.ok) { subOk = true; break; }
+        }
+        // Verify current subscriptions
+        const list = await fetch(`https://graph.facebook.com/v21.0/${wabaId}/subscribed_apps`, { headers: auth });
+        const ld = (await list.json().catch(() => ({}))) as any;
+        details.push(`list: ${list.ok ? JSON.stringify(ld?.data ?? ld) : ld?.error?.message ?? list.status}`);
+        steps.push({ step: 'App subscribed to WhatsApp account', ok: subOk, detail: details.join(' · ') });
         const settings = parseSettings(storeRow.settingsJson); settings.wabaId = wabaId;
         await db.update(schema.stores).set({ settingsJson: JSON.stringify(settings) }).where(eq(schema.stores.id, storeRow.id)).catch(() => {});
       }
