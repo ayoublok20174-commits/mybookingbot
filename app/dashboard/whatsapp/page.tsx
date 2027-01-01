@@ -1,4 +1,6 @@
 'use client';
+// Always render fresh inside the dashboard (never serve a cached landing page here).
+export const dynamic = 'force-dynamic';
 import * as React from 'react';
 import { CheckCircle2, Copy, MessageCircle, PlugZap, Trash2 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
