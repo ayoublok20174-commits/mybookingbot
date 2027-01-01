@@ -207,6 +207,17 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
         const settings = parseSettings(storeRow.settingsJson); settings.wabaId = wabaId;
         await db.update(schema.stores).set({ settingsJson: JSON.stringify(settings) }).where(eq(schema.stores.id, storeRow.id)).catch(() => {});
       }
+      // Diagnostics: what webhook does Meta hold for this number / app?
+      const wc = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}?fields=webhook_configuration,display_phone_number,verified_name`, { headers: auth });
+      const wcd = (await wc.json().catch(() => ({}))) as any;
+      steps.push({ step: 'Meta webhook_configuration for number', ok: wc.ok, detail: JSON.stringify(wcd?.webhook_configuration ?? wcd?.error?.message ?? wcd) });
+      const appInfo = await fetch('https://graph.facebook.com/v21.0/app?fields=id,name', { headers: auth });
+      const appD = (await appInfo.json().catch(() => ({}))) as any;
+      if (appD?.id && creds.appSecret) {
+        const subs = await fetch(`https://graph.facebook.com/v21.0/${appD.id}/subscriptions?access_token=${encodeURIComponent(`${appD.id}|${creds.appSecret}`)}`);
+        const sd = (await subs.json().catch(() => ({}))) as any;
+        steps.push({ step: 'App webhook subscriptions', ok: subs.ok, detail: JSON.stringify(sd?.data ?? sd?.error?.message ?? sd) });
+      }
       // 2) Send real test message to owner number
       const { sendText, sendTemplate } = await import('@/lib/whatsapp');
       const sent = await sendText(db, env, storeRow, to, 'Salam! ✅ Siyola automatic self-test: your bot can send on real WhatsApp.', { skipWindowCheck: true });
