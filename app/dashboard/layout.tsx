@@ -2,7 +2,7 @@
 import * as React from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
-import { signOut, useSession } from 'next-auth/react';
+import { supabase } from '@/lib/supabase';
 import { LayoutDashboard, MessagesSquare, CalendarCheck, ShoppingBag, Package, BookOpen, FileText, Users, FlaskConical, Settings, CreditCard, ShieldCheck, Menu, X, LogOut, MessageCircle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { LangToggle, Loading } from '@/components/shared';
@@ -25,14 +25,22 @@ const NAV: { href: string; key: TKey; icon: typeof LayoutDashboard }[] = [
 ];
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
   const { t } = useLanguage(); const router = useRouter(); const pathname = usePathname();
-  const { data: session, status } = useSession();
+  const [email, setEmail] = React.useState(''); const [status, setStatus] = React.useState<'loading'|'authenticated'|'unauthenticated'>('loading');
   const [open, setOpen] = React.useState(false);
   const [storeName, setStoreName] = React.useState('');
   const [botOn, setBotOn] = React.useState<boolean | null>(null);
-  const role = (session?.user as { role?: string } | undefined)?.role;
-  const roleLabel = role === 'super_admin' ? t('roleAdmin') : role === 'staff' ? t('roleStaff') : role ? t('roleOwner') : '';
+  const role: string = 'owner'; const roleLabel = t('roleOwner');
 
-  React.useEffect(() => { if (status === 'unauthenticated') router.replace('/login'); }, [status, router]);
+  React.useEffect(() => {
+    supabase.auth.getSession().then(({ data }) => {
+      if (data.session) { setEmail(data.session.user.email ?? ''); setStatus('authenticated'); }
+      else { setStatus('unauthenticated'); router.replace('/login'); }
+    });
+    const { data: sub } = supabase.auth.onAuthStateChange((_e, sess) => {
+      if (!sess) { setStatus('unauthenticated'); router.replace('/login'); }
+    });
+    return () => sub.subscription.unsubscribe();
+  }, [router]);
   React.useEffect(() => {
     if (status !== 'authenticated') return;
     api<any>('/api/me').then((d) => {
@@ -69,11 +77,6 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             </Link>
           );
         })}
-        {role === 'super_admin' && (
-          <Link href="/admin" className="flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-50">
-            <ShieldCheck className="size-4" />{t('admin')}
-          </Link>
-        )}
       </nav>
       <div className="space-y-2 border-t border-slate-100 p-3">
         <button onClick={toggleBot} disabled={botOn === null} aria-pressed={!!botOn}
@@ -83,8 +86,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             <span className={cn('absolute top-0.5 size-5 rounded-full bg-white shadow transition-all', botOn ? 'start-[22px]' : 'start-0.5')} />
           </span>
         </button>
-        <div className="truncate px-1 text-xs text-slate-500">{session?.user?.email}{roleLabel ? ` · ${roleLabel}` : ''}</div>
-        <Button variant="ghost" className="w-full justify-start" onClick={() => signOut({ callbackUrl: '/' })}><LogOut />{t('logout')}</Button>
+        <div className="truncate px-1 text-xs text-slate-500">{email}{roleLabel ? ` · ${roleLabel}` : ''}</div>
+        <Button variant="ghost" className="w-full justify-start" onClick={async () => { await supabase.auth.signOut(); router.push('/'); }}><LogOut />{t('logout')}</Button>
       </div>
     </div>
   );

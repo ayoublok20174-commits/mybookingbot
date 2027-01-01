@@ -17,13 +17,13 @@
     "db:seed:local": "wrangler d1 execute siyola-db --local --file=migrations/0001_seed.sql"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.121.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "drizzle-orm": "^0.44.2",
     "lucide-react": "^0.525.0",
     "mammoth": "^1.9.0",
     "next": "^14.2.35",
-    "next-auth": "^4.24.11",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "tailwind-merge": "^3.3.1"
@@ -41,5 +41,5 @@
     "typescript": "^5.5.0",
     "wrangler": "^4.20.0"
   },
-  "description": "Siyola \u2014 WhatsApp bookings & sales for your business"
+  "description": "Siyola — WhatsApp bookings & sales for your business"
 }

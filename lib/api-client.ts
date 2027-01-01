@@ -1,4 +1,5 @@
 /** Typed fetch wrapper for Siyola APIs (see CONTRACT.md). Errors: {error}. */
+import { supabase } from './supabase';
 export class ApiError extends Error {
   status: number; code: string;
   constructor(status: number, message: string) { super(message); this.status = status; this.code = message; }
@@ -15,11 +16,13 @@ async function handle<T>(res: Response): Promise<T> {
 }
 export async function api<T = any>(path: string, init?: RequestInit & { json?: unknown }): Promise<T> {
   const { json, headers, ...rest } = init ?? {};
+  const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: { session: null } } as any));
+  const authHeaders: Record<string,string> = session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {};
   let res: Response;
   try {
     res = await fetch(path, {
       ...rest,
-      headers: { ...(json !== undefined ? { 'Content-Type': 'application/json' } : {}), ...headers },
+      headers: { ...(json !== undefined ? { 'Content-Type': 'application/json' } : {}), ...authHeaders, ...headers },
       body: json !== undefined ? JSON.stringify(json) : rest.body,
     });
   } catch { throw new ApiError(0, 'NETWORK_ERROR'); }
@@ -27,7 +30,8 @@ export async function api<T = any>(path: string, init?: RequestInit & { json?: u
 }
 export async function apiForm<T = any>(path: string, form: FormData, method = 'POST'): Promise<T> {
   let res: Response;
-  try { res = await fetch(path, { method, body: form }); }
+  const { data: { session } } = await supabase.auth.getSession().catch(() => ({ data: { session: null } } as any));
+  try { res = await fetch(path, { method, body: form, headers: session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : {} }); }
   catch { throw new ApiError(0, 'NETWORK_ERROR'); }
   return handle<T>(res);
 }

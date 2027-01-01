@@ -2,7 +2,7 @@
 import * as React from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { signOut, useSession } from 'next-auth/react';
+import { supabase } from '@/lib/supabase';
 import { LogOut, MessageCircle, ShieldAlert } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
@@ -15,8 +15,9 @@ import { countryName, fmtDate } from '@/lib/utils';
 
 export default function AdminPage() {
   const { t, lang } = useLanguage(); const router = useRouter();
-  const { data: session, status } = useSession();
-  const role = (session?.user as { role?: string } | undefined)?.role;
+  const [status, setStatus] = React.useState<'loading'|'authenticated'|'unauthenticated'>('loading');
+  const role: string = 'owner';
+  React.useEffect(() => { supabase.auth.getSession().then(({ data }) => setStatus(data.session ? 'authenticated' : 'unauthenticated')); }, []);
   const [rows, setRows] = React.useState<any[]>([]); const [error, setError] = React.useState<unknown>(null); const [loading, setLoading] = React.useState(true); const [msg, setMsg] = React.useState('');
   React.useEffect(() => { if (status === 'unauthenticated') router.replace('/login'); }, [status, router]);
   const load = React.useCallback(() => { setLoading(true); setError(null);
@@ -35,7 +36,7 @@ export default function AdminPage() {
           <span className="grid size-9 place-items-center rounded-full bg-brand-600 text-white"><MessageCircle className="size-5" /></span>
           {t('appName')} · {t('admin')}</Link>
         <div className="flex items-center gap-2"><LangToggle />
-          <Button variant="ghost" onClick={() => signOut({ callbackUrl: '/' })}><LogOut />{t('logout')}</Button></div>
+          <Button variant="ghost" onClick={async () => { await supabase.auth.signOut(); router.push('/'); }}><LogOut />{t('logout')}</Button></div>
       </header>
       <main className="mx-auto max-w-7xl p-4 sm:p-6">
         <PageHeader title={t('allStores')} />

@@ -1,6 +1,6 @@
 /**
  * Siyola REST API router — implements every endpoint in CONTRACT.md.
- * Tenant scoping: storeId comes ONLY from the NextAuth session (super_admin
+ * Tenant scoping: storeId comes ONLY from the verified Supabase session (super_admin
  * may pass ?storeId=, defaulting to the first store for read convenience).
  * Errors are {error, code?}. Auth/webhook/cron live in their own route files.
  */
@@ -98,7 +98,7 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
           ok: true, demoMode: isDemoModeEnv(env),
           integrations: {
             whatsapp: !!(cfg.token && cfg.phoneNumberId),
-            gemini: !!env.GEMINI_API_KEY, openai: !!env.OPENAI_API_KEY,
+            supabase: true, gemini: !!env.GEMINI_API_KEY, openai: !!env.OPENAI_API_KEY,
             d1: !!env.DB, r2: !!env.MEDIA, queue: !!env.SEND_QUEUE,
           },
         });
@@ -111,51 +111,13 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
         });
       }
     }
-    // ---- public: register ----
+    // ---- register: handled by Supabase Auth (email+password) on /register ----
     if (route === 'register' && method === 'POST') {
-      if (rateLimited(`register:${clientIp(req)}`, 10, 60 * 60 * 1000)) {
-        return err('Too many registrations from this address. Try again later.', 429, 'RATE_LIMITED');
-      }
-      const b = await body(req);
-      const storeName = str(b.storeName).trim().slice(0, 120); const email = str(b.email).toLowerCase().trim();
-      const password = str(b.password);
-      if (!storeName || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || password.length < 8) {
-        return err('storeName, a valid email and a password of 8+ characters are required');
-      }
-      const { db } = await ensureReady();
-      const existing = await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.email, email)).limit(1);
-      if (existing.length) return err('An account with this email already exists', 409, 'EMAIL_TAKEN');
-      const storeId = uid(); const now = nowISO();
-      // Any country/currency/timezone/language the client sends — validated
-      // by format only, never mapped through a hardcoded country table.
-      const country = validCountry(b.country, 'US');
-      const currency = validCurrency(b.currency, 'USD');
-      const timezone = validTimezone(b.timezone, 'UTC');
-      const language = validLanguage(b.language, 'en');
-      await db.insert(schema.stores).values({
-        id: storeId, name: storeName, country, currency, timezone, language,
-        ownerEmail: email, settingsJson: JSON.stringify(defaultSettings(storeName)), createdAt: now,
-      });
-      const userId = uid();
-      try {
-        await db.insert(schema.users).values({
-          id: userId, storeId, email, name: str(b.ownerName).slice(0, 120), role: 'owner',
-          passwordHash: await hashPassword(password), createdAt: now,
-        });
-      } catch {
-        await db.delete(schema.stores).where(eq(schema.stores.id, storeId));
-        return err('An account with this email already exists', 409, 'EMAIL_TAKEN');
-      }
-      // Seed an approved reminder template so cron works out of the box.
-      await db.insert(schema.templates).values({
-        id: uid(), storeId, name: 'booking_reminder', category: 'UTILITY', language: language.split('-')[0],
-        body: 'Hi {{1}}, this is a reminder for your {{2}} appointment on {{3}} at {{4}}. See you soon!', status: 'approved', createdAt: now,
-      });
-      return json({ ok: true, storeId, user: { id: userId, email, role: 'owner', storeId } }, 201);
+      return err('Create your account on the register page (Supabase Auth).', 410, 'USE_SUPABASE_AUTH');
     }
 
     // ---- everything below requires a session ----
-    const session = await requireSession();
+    const session = await requireSession(req);
     if (!session) return err('Unauthorized', 401, 'UNAUTHORIZED');
     const { db, env } = await ensureReady();
     const user = session.user;

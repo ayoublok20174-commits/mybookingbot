@@ -2,7 +2,7 @@
 import * as React from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { signIn } from 'next-auth/react';
+import { supabase } from '@/lib/supabase';
 import { MessageCircle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -32,9 +32,13 @@ export default function RegisterPage() {
   async function submit(e: React.FormEvent) {
     e.preventDefault(); setBusy(true); setError('');
     try {
-      await api('/api/register', { method: 'POST', json: { ...form, email: form.email.trim() } });
-      const res = await signIn('credentials', { email: form.email.trim(), password: form.password, redirect: false });
-      if (!res || res.error) { router.push('/login'); return; }
+      const { data, error } = await supabase.auth.signUp({
+        email: form.email.trim(), password: form.password,
+        options: { data: { store_name: form.storeName, owner_name: form.ownerName, country: form.country, currency: form.currency, timezone: form.timezone } },
+      });
+      if (error) throw new Error(error.message);
+      if (!data.session) { router.push('/login'); return; }
+      await api('/api/me'); // provisions this user's own store workspace
       router.push('/dashboard'); router.refresh();
     } catch (err) { setError(err instanceof Error ? err.message : t('error')); }
     finally { setBusy(false); }
@@ -42,7 +46,7 @@ export default function RegisterPage() {
   const field = (key: 'storeName' | 'ownerName' | 'email' | 'password', label: string, type = 'text', autoComplete?: string) => (
     <div className="space-y-1.5">
       <Label htmlFor={key}>{label}</Label>
-      <Input id={key} type={type} required autoComplete={autoComplete} minLength={key === 'password' ? 6 : undefined}
+      <Input id={key} type={type} required autoComplete={autoComplete} minLength={key === 'password' ? 8 : undefined}
         value={form[key]} onChange={(e) => set(key, e.target.value)} />
     </div>
   );

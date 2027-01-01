@@ -2,7 +2,7 @@
 import * as React from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/navigation';
-import { getSession, signIn } from 'next-auth/react';
+import { supabase } from '@/lib/supabase';
 import { MessageCircle } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
@@ -18,11 +18,9 @@ export default function LoginPage() {
   async function submit(e: React.FormEvent) {
     e.preventDefault(); setBusy(true); setError('');
     try {
-      const res = await signIn('credentials', { email: email.trim(), password, redirect: false });
-      if (!res || res.error) { setError(t('invalidCreds')); return; }
-      const session = await getSession();
-      const role = (session?.user as { role?: string } | undefined)?.role;
-      router.push(role === 'super_admin' ? '/admin' : '/dashboard');
+      const { error } = await supabase.auth.signInWithPassword({ email: email.trim(), password });
+      if (error) { setError(t('invalidCreds')); return; }
+      router.push('/dashboard');
       router.refresh();
     } catch { setError(t('invalidCreds')); }
     finally { setBusy(false); }

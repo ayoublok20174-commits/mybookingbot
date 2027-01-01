@@ -1,101 +1,84 @@
 /**
- * NextAuth v4 credentials auth (JWT). Roles: super_admin | owner | staff.
- *
- * NEXTAUTH_SECRET: required in production. There is deliberately NO
- * hardcoded fallback secret for a public deploy — if the secret is missing
- * outside localhost, auth is effectively disabled (authorize returns null,
- * an error is logged) instead of silently signing sessions with a
- * publicly-known key. On localhost / `next dev` a throwaway dev-only
- * secret keeps zero-setup demo login working.
+ * Supabase Auth (email + password). The browser sends the Supabase access
+ * token as `Authorization: Bearer <token>`; we verify it with Supabase,
+ * read the user's own store from Supabase (Row Level Security: a user can
+ * only ever read their own store row), and provision/link the matching
+ * workspace store used by the bot/dashboard data. One user = one store
+ * (unique user_id in Supabase) = one WhatsApp number (unique whatsapp_number).
  */
-import type { NextAuthOptions } from 'next-auth';
-import CredentialsProvider from 'next-auth/providers/credentials';
-import { getServerSession } from 'next-auth';
 import { eq } from 'drizzle-orm';
 import { ensureReady, schema } from './db';
-import { isLocalEnv } from './env';
-import { verifyPassword } from './util';
+import { SUPABASE_URL, SUPABASE_ANON_KEY } from './supabase';
+import { uid, nowISO, defaultSettings, validCountry, validCurrency, validTimezone } from './util';
 
-function resolveSecret(): string | undefined {
-  const secret = process.env.NEXTAUTH_SECRET || undefined;
-  if (secret) return secret;
-  if (isLocalEnv(process.env as Record<string, unknown>)) {
-    return 'siyola-local-dev-only-secret-not-for-production';
-  }
-  console.error(
-    '[auth] NEXTAUTH_SECRET is not set. Refusing to sign sessions with a ' +
-    'fallback secret in production — set it with `wrangler secret put NEXTAUTH_SECRET`.',
+export type SessionUser = { id: string; email: string; name: string; role: string; storeId: string | null };
+
+async function supabaseUser(token: string) {
+  const res = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+    headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${token}` },
+  });
+  if (!res.ok) return null;
+  return (await res.json()) as { id: string; email?: string; user_metadata?: Record<string, string> };
+}
+
+async function supabaseStore(token: string, userId: string) {
+  const res = await fetch(
+    `${SUPABASE_URL}/rest/v1/stores?select=*&user_id=eq.${userId}&limit=1`,
+    { headers: { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${token}` } },
   );
-  return undefined;
+  if (!res.ok) return null;
+  const rows = (await res.json()) as any[];
+  return rows[0] ?? null;
 }
-const SECRET = resolveSecret();
-
-// Best-effort brute-force brake (per isolate; Cloudflare may run several).
-// A durable limiter would need KV/D1, but this stops naive credential
-// stuffing against a single isolate. Keyed by email, 10 failures / 15 min.
-const failures = new Map<string, { count: number; resetAt: number }>();
-function tooManyFailures(email: string): boolean {
-  const rec = failures.get(email);
-  return !!rec && rec.resetAt > Date.now() && rec.count >= 10;
-}
-function recordFailure(email: string): void {
-  const now = Date.now();
-  const rec = failures.get(email);
-  if (!rec || rec.resetAt <= now) failures.set(email, { count: 1, resetAt: now + 15 * 60 * 1000 });
-  else rec.count += 1;
-  if (failures.size > 5000) failures.clear(); // bound memory under attack
-}
-
-export const authOptions: NextAuthOptions = {
-  secret: SECRET,
-  session: { strategy: 'jwt' },
-  pages: { signIn: '/login' },
-  providers: [
-    CredentialsProvider({
-      name: 'Credentials',
-      credentials: { email: { label: 'Email', type: 'email' }, password: { label: 'Password', type: 'password' } },
-      async authorize(credentials) {
-        if (!SECRET) return null; // production without NEXTAUTH_SECRET: fail closed
-        if (!credentials?.email || !credentials?.password) return null;
-        const email = credentials.email.toLowerCase().trim();
-        if (tooManyFailures(email)) return null;
-        try {
-          const { db } = await ensureReady();
-          const rows = await db.select().from(schema.users)
-            .where(eq(schema.users.email, email)).limit(1);
-          const user = rows[0];
-          if (!user || !(await verifyPassword(credentials.password, user.passwordHash))) {
-            recordFailure(email);
-            return null;
-          }
-          failures.delete(email);
-          return { id: user.id, email: user.email, name: user.name ?? '', role: user.role, storeId: user.storeId };
-        } catch (e) {
-          console.error('[auth] authorize failed', e);
-          return null;
-        }
-      },
-    }),
-  ],
-  callbacks: {
-    jwt({ token, user }) {
-      if (user) { token.id = user.id; token.role = user.role; token.storeId = user.storeId; }
-      return token;
-    },
-    session({ session, token }) {
-      session.user = {
-        id: String(token.id ?? ''), email: session.user?.email ?? token.email ?? '',
-        name: session.user?.name ?? token.name ?? '',
-        role: String(token.role ?? 'owner'), storeId: (token.storeId as string | null) ?? null,
-      };
-      return session;
-    },
-  },
-};
 
 /** Session or null. API routes turn null into 401 {error}. */
-export async function requireSession() {
-  if (!SECRET) return null;
-  const session = await getServerSession(authOptions);
-  return session?.user?.id ? session : null;
+export async function requireSession(req?: Request): Promise<{ user: SessionUser } | null> {
+  const auth = req?.headers.get('authorization') || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7) : '';
+  if (!token) return null;
+  try {
+    const sbUser = await supabaseUser(token);
+    if (!sbUser?.id) return null;
+    const email = (sbUser.email || '').toLowerCase();
+    const { db } = await ensureReady();
+
+    const byId = (await db.select().from(schema.users).where(eq(schema.users.id, sbUser.id)).limit(1))[0];
+    if (byId) return { user: { id: byId.id, email: byId.email, name: byId.name ?? '', role: byId.role, storeId: byId.storeId } };
+
+    // Existing workspace account with same email: link to its store.
+    const byEmail = email
+      ? (await db.select().from(schema.users).where(eq(schema.users.email, email)).limit(1))[0]
+      : undefined;
+    if (byEmail) return { user: { id: byEmail.id, email: byEmail.email, name: byEmail.name ?? '', role: byEmail.role, storeId: byEmail.storeId } };
+
+    // First login: provision workspace from the Supabase store row (RLS-scoped).
+    const store = await supabaseStore(token, sbUser.id);
+    const meta = sbUser.user_metadata || {};
+    const storeId = store?.id || uid();
+    const name = store?.name || meta.store_name || 'My Store';
+    const now = nowISO();
+    const existingStore = (await db.select({ id: schema.stores.id }).from(schema.stores).where(eq(schema.stores.id, storeId)).limit(1))[0];
+    if (!existingStore) {
+      await db.insert(schema.stores).values({
+        id: storeId, name,
+        country: validCountry(store?.country || meta.country, 'US'),
+        currency: validCurrency(store?.currency || meta.currency, 'USD'),
+        timezone: validTimezone(store?.timezone || meta.timezone, 'UTC'),
+        ownerEmail: email, settingsJson: JSON.stringify(defaultSettings(name)), createdAt: now,
+      });
+      await db.insert(schema.templates).values({
+        id: uid(), storeId, name: 'booking_reminder', category: 'UTILITY', language: 'en',
+        body: 'Hi {{1}}, this is a reminder for your {{2}} appointment on {{3}} at {{4}}. See you soon!',
+        status: 'approved', createdAt: now,
+      });
+    }
+    await db.insert(schema.users).values({
+      id: sbUser.id, storeId, email, name: store?.owner_name || meta.owner_name || '',
+      role: 'owner', passwordHash: 'supabase-auth', createdAt: now,
+    });
+    return { user: { id: sbUser.id, email, name: store?.owner_name || meta.owner_name || '', role: 'owner', storeId } };
+  } catch (e) {
+    console.error('[auth] supabase session check failed', e);
+    return null;
+  }
 }
