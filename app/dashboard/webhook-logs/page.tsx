@@ -24,6 +24,8 @@ export default function WebhookLogsPage() {
   const [status, setStatus] = React.useState<any>(null);
   const [error, setError] = React.useState<unknown>(null);
   const [loading, setLoading] = React.useState(true);
+  const [repairing, setRepairing] = React.useState(false);
+  const [steps, setSteps] = React.useState<any[] | null>(null);
   const load = React.useCallback(() => {
     setLoading(true); setError(null);
     Promise.all([
@@ -45,7 +47,21 @@ export default function WebhookLogsPage() {
               {status.connected && <p><b>App Secret:</b> {status.hasAppSecret ? '✅ Saved' : '❌ Missing — messages will be rejected'}</p>}
             </CardContent></Card>
           )}
-          <Button variant="outline" onClick={load}>↻ Refresh</Button>
+          <div className="flex flex-wrap gap-2">
+            <Button onClick={async () => {
+              setRepairing(true); setSteps(null);
+              try { const r = await api<any>('/api/whatsapp-repair', { method: 'POST' }); setSteps(r.steps ?? []); }
+              catch (e) { setSteps([{ step: 'Auto-repair', ok: false, detail: e instanceof Error ? e.message : 'Failed' }]); }
+              finally { setRepairing(false); load(); }
+            }} disabled={repairing}>{repairing ? 'Repairing…' : '🛠️ Auto-repair connection'}</Button>
+            <Button variant="outline" onClick={load}>↻ Refresh</Button>
+          </div>
+          <p className="text-sm text-slate-600">Auto-repair uses your saved WhatsApp details to fix the Meta side for you: it checks your token, sets the webhook callback to Siyola, and subscribes your app so Meta delivers messages. No copy/paste. After it finishes, send “salam” to your number and refresh this page.</p>
+          {steps && (
+            <Card><CardContent className="space-y-1.5 p-4 text-sm">
+              {steps.map((x: any, i: number) => <p key={i}>{x.ok ? '✅' : '❌'} <b>{x.step}:</b> {x.detail}</p>)}
+            </CardContent></Card>
+          )}
           {rows.length === 0 ? (
             <Card><CardContent className="p-4 text-sm text-slate-600">
               No webhook events yet. If you already sent a WhatsApp message and nothing appears here after refreshing,

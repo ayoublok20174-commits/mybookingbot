@@ -558,6 +558,61 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       return json({ connected: true, hasAppSecret: !!creds.appSecret, tokenValid: metaOk, displayPhoneNumber: display, metaError });
     }
 
+    // ---- WhatsApp auto-repair: fix Meta-side config with SAVED credentials ----
+    // Uses the owner's saved token + app secret server-side to: test the token,
+    // find the Meta app, (re)set the webhook callback to Siyola, subscribe the
+    // app to the WhatsApp Business Account. Owner clicks one button; no copy/paste.
+    if (route === 'whatsapp-repair' && method === 'POST') {
+      const e = needStore(); if (e) return e;
+      const storeRow = (await db.select().from(schema.stores).where(eq(schema.stores.id, storeId!)).limit(1))[0];
+      const { getWhatsAppCredentials } = await import('@/lib/whatsapp-credentials');
+      const creds = storeRow?.whatsappPhoneNumberId ? await getWhatsAppCredentials(env, storeRow.whatsappPhoneNumberId ?? '') : null;
+      if (!creds) return err('Connect WhatsApp first in WhatsApp Settings.', 400, 'NOT_CONNECTED');
+      const steps: { step: string; ok: boolean; detail: string }[] = [];
+      const graph = async (path: string, init?: RequestInit) => {
+        const r = await fetch(`https://graph.facebook.com/v21.0/${path}`, init);
+        const d = (await r.json().catch(() => ({}))) as any;
+        return { ok: r.ok, d, error: d?.error?.message ?? '' };
+      };
+      const auth = { authorization: `Bearer ${creds.accessToken}` };
+      // 1) Token valid + phone number reachable?
+      const phone = await graph(`${storeRow!.whatsappPhoneNumberId}?fields=display_phone_number,verified_name,whatsapp_business_account`, { headers: auth });
+      steps.push({ step: 'Access Token', ok: phone.ok, detail: phone.ok ? `Valid — ${phone.d.display_phone_number ?? ''}` : `Meta rejected the token: ${phone.error}. Paste a fresh token in WhatsApp Settings.` });
+      // 2) Find Meta app id from the token
+      const app = await graph('app?fields=id,name', { headers: auth });
+      const appId = app.d?.id ? String(app.d.id) : '';
+      steps.push({ step: 'Meta app', ok: !!appId, detail: appId ? `Found app ${app.d.name ?? appId}` : `Could not identify the Meta app from this token: ${app.error}` });
+      // 3) (Re)set webhook callback URL + messages field using app token (app_id|app_secret)
+      if (appId && creds.appSecret) {
+        const body = new URLSearchParams({
+          object: 'whatsapp_business_account',
+          callback_url: 'https://siyola.ayoublok20174.workers.dev/api/whatsapp/webhook',
+          verify_token: creds.verifyToken,
+          fields: 'messages',
+          access_token: `${appId}|${creds.appSecret}`,
+        });
+        const sub = await graph(`${appId}/subscriptions`, { method: 'POST', body });
+        steps.push({ step: 'Webhook callback URL', ok: sub.ok, detail: sub.ok ? 'Callback set to Siyola and messages field subscribed' : `Meta refused: ${sub.error}` });
+      } else {
+        steps.push({ step: 'Webhook callback URL', ok: false, detail: !creds.appSecret ? 'App Secret missing in WhatsApp Settings' : 'Skipped (no app id)' });
+      }
+      // 4) Subscribe app to the WhatsApp Business Account
+      const wabaId = phone.d?.whatsapp_business_account?.id ? String(phone.d.whatsapp_business_account.id) : '';
+      if (wabaId) {
+        const r = await graph(`${wabaId}/subscribed_apps`, { method: 'POST', headers: auth });
+        steps.push({ step: 'App subscribed to your WhatsApp account', ok: r.ok, detail: r.ok ? 'Subscribed — Meta will now deliver messages to Siyola' : `Meta refused: ${r.error}` });
+      } else {
+        steps.push({ step: 'App subscribed to your WhatsApp account', ok: false, detail: 'Could not read the WhatsApp Business Account id from Meta with this token' });
+      }
+      await db.insert(schema.webhookLogs).values({
+        id: uid(), storeId: storeId!, phoneNumberId: storeRow!.whatsappPhoneNumberId ?? '', fromNumber: '',
+        status: steps.every((x) => x.ok) ? 'verify_ok' : 'verify_failed',
+        reason: 'Auto-repair: ' + steps.map((x) => `${x.step}: ${x.ok ? 'OK' : 'FAILED'}`).join(' · '),
+        createdAt: nowISO(),
+      }).catch(() => {});
+      return json({ steps });
+    }
+
     // ---- WhatsApp Settings: test pasted credentials against Meta (no save) ----
     if (route === 'whatsapp-test' && method === 'POST') {
       const e = needStore(); if (e) return e;
