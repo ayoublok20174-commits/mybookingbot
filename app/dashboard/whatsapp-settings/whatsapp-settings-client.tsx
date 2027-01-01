@@ -188,7 +188,7 @@ export default function WhatsAppSettingsPage() {
         </CardHeader>
         <CardContent className="space-y-4">
           <div className="space-y-1.5">
-            <Label htmlFor="waba-id">WhatsApp Business Account ID</Label>
+            <Label htmlFor="waba-id">Messaging account ID (WhatsApp Business Account)</Label>
             <Input id="waba-id" inputMode="numeric" placeholder="e.g. 123456789012345" value={wabaId} onChange={(e) => setWabaId(e.target.value)} />
             <p className="text-xs text-slate-500">{wabaNote || 'Siyola fills this automatically from your saved token.'}</p>
           </div>

@@ -809,7 +809,7 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       if (wabaId) {
         const r = await fetch(`https://graph.facebook.com/v21.0/${wabaId}/subscribed_apps`, { method: 'POST', headers: auth });
         const d = (await r.json().catch(() => ({}))) as any;
-        steps.push({ step: 'Subscribe app to WhatsApp account', ok: r.ok, detail: r.ok ? `Subscribed to account ${wabaId}` : `Meta refused: ${d?.error?.message ?? r.status}` });
+        steps.push({ step: 'Subscribe app to WhatsApp account', ok: r.ok, detail: r.ok ? `Subscribed to account ${wabaId}` : d?.error?.error_subcode === 2388339 ? 'Meta: this ID is the new WhatsApp account (phone holder) — the API needs the Messaging account ID instead. In Business Settings assign the Messaging account to your System User with Full Control, generate a new token, save it here, and enter the Messaging account ID.' : `Meta refused: ${d?.error?.message ?? r.status}` });
         const settings = parseSettings(storeRow.settingsJson); settings.wabaId = wabaId;
         await db.update(schema.stores).set({ settingsJson: JSON.stringify(settings) }).where(eq(schema.stores.id, storeId!)).catch(() => {});
       }
