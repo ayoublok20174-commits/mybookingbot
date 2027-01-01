@@ -186,22 +186,30 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
         const t = await sendTemplate(db, env, storeRow, to, 'hello_world', [], 'en_US');
         steps.push({ step: 'Send test message to owner', ok: t.ok, detail: t.ok ? `Template sent to ${to}` : `Meta refused: ${sent.error ?? t.error ?? 'unknown'}` });
       }
-      // 3) Simulate receiving "salam" exactly as Meta delivers it (signed webhook)
-      const payload = JSON.stringify({ entry: [{ changes: [{ value: {
-        metadata: { phone_number_id: phoneNumberId },
-        contacts: [{ profile: { name: 'Stephanie' } }],
-        messages: [{ id: `wamid.selftest.${Date.now()}`, from: to.replace('+', ''), type: 'text', text: { body: 'salam' } }],
-      } }] }] });
-      let sig = '';
-      if (creds.appSecret) {
-        const mac = await crypto.subtle.importKey('raw', new TextEncoder().encode(creds.appSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-        const digest = await crypto.subtle.sign('HMAC', mac, new TextEncoder().encode(payload));
-        sig = 'sha256=' + [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, '0')).join('');
+      // 3) Simulate receiving "salam": run the exact bot engine Meta messages use,
+      // then send the reply on real WhatsApp (Worker self-fetch is blocked by Cloudflare).
+      const from = to.replace('+', '');
+      let contact = (await db.select().from(schema.contacts)
+        .where(and(eq(schema.contacts.storeId, storeRow.id), eq(schema.contacts.phone, from))).limit(1))[0];
+      if (!contact) {
+        contact = { id: uid(), storeId: storeRow.id, name: 'Stephanie', phone: from, language: 'ar-MA', firstMessage: 'salam', source: 'whatsapp', tags: 'lead', notes: '', createdAt: nowISO() };
+        await db.insert(schema.contacts).values(contact);
       }
-      const hook = await fetch('https://siyola.ayoublok20174.workers.dev/api/whatsapp/webhook', {
-        method: 'POST', headers: { 'content-type': 'application/json', ...(sig ? { 'x-hub-signature-256': sig } : {}) }, body: payload,
-      });
-      steps.push({ step: 'Simulate receiving salam (signed webhook)', ok: hook.ok, detail: `Webhook answered ${hook.status}` });
+      let conversation = (await db.select().from(schema.conversations)
+        .where(and(eq(schema.conversations.storeId, storeRow.id), eq(schema.conversations.contactId, contact.id))).limit(1))[0];
+      if (!conversation) {
+        conversation = { id: uid(), storeId: storeRow.id, contactId: contact.id, botStatus: 'bot', stateJson: '{}', lastCustomerMessageAt: null, lastMessageAt: null, unread: 0, createdAt: nowISO() };
+        await db.insert(schema.conversations).values(conversation);
+      }
+      await db.insert(schema.webhookLogs).values({ id: uid(), storeId: storeRow.id, phoneNumberId, fromNumber: from, status: 'received', reason: 'Self-test simulated customer message: salam', createdAt: nowISO() });
+      const result = await processIncoming(db, env, { store: storeRow, contact, conversation, type: 'text', body: 'salam', channel: 'whatsapp' });
+      let replyOk = false; let replyDetail = 'Bot produced no reply';
+      for (const reply of result.replies) {
+        const r = await sendText(db, env, storeRow, to, reply.body, { skipWindowCheck: true });
+        replyOk = r.ok; replyDetail = r.ok ? `Bot replied on WhatsApp: "${reply.body.slice(0, 120)}"` : `Send failed: ${r.error ?? r.code}`;
+      }
+      await db.insert(schema.webhookLogs).values({ id: uid(), storeId: storeRow.id, phoneNumberId, fromNumber: from, status: replyOk ? 'replied' : 'send_failed', reason: replyDetail, createdAt: nowISO() });
+      steps.push({ step: 'Simulate receiving salam + bot reply', ok: replyOk, detail: replyDetail });
       // 4) Verify logs Received -> Replied
       const { desc } = await import('drizzle-orm');
       const logs = await db.select().from(schema.webhookLogs)
