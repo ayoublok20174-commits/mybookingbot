@@ -26,7 +26,11 @@ export function PhoneInput({ id, value, onChange, defaultCountry = 'MA' }: {
   const dial = '+' + getCountryCallingCode(country);
   const full = dial + national.replace(/\D/g, '').replace(/^0+/, '');
   const check = national ? parsePhoneNumberFromString(full) : undefined;
-  const valid = !!check?.isValid();
+  // Meta WhatsApp test numbers are +1 555-xxx-xxxx (fictional 555 range):
+  // libphonenumber rejects them, but they are valid for Meta testing.
+  const nationalDigits = national.replace(/\D/g, '').replace(/^0+/, '');
+  const isMetaTest = dial === '+1' && /^555\d{7}$/.test(nationalDigits);
+  const valid = !!check?.isValid() || isMetaTest;
   const emit = (c: CountryCode, nat: string) => {
     const digits = nat.replace(/\D/g, '').replace(/^0+/, '');
     onChange(digits ? '+' + getCountryCallingCode(c) + digits : '');
@@ -47,10 +51,13 @@ export function PhoneInput({ id, value, onChange, defaultCountry = 'MA' }: {
       </div>
       {national ? (
         <p className={cn('mt-1 text-xs', valid ? 'text-green-600' : 'text-red-600')}>
-          {valid ? `✓ Correct number: ${check!.formatInternational()}` : '✗ This number looks wrong for the selected country. Check the digits.'}
+          {valid
+            ? (isMetaTest ? `✓ Correct Meta test number: +1 555-${nationalDigits.slice(3, 6)}-${nationalDigits.slice(6)}` : `✓ Correct number: ${check!.formatInternational()}`)
+            : '✗ This number looks wrong for the selected country. Check the digits.'}
         </p>
       ) : null}
     </div>
   );
 }
-export const isValidPhone = (v: string) => !!parsePhoneNumberFromString(v)?.isValid();
+export const isValidPhone = (v: string) =>
+  !!parsePhoneNumberFromString(v)?.isValid() || /^\+1555\d{7}$/.test(v.replace(/[\s()-]/g, ''));
