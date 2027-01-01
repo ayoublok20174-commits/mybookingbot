@@ -102,6 +102,17 @@ async function discoverWaba(env: any, creds: { accessToken: string; appSecret?: 
     tried.push(`app whatsapp accounts: ${appAccounts.ok ? (appAccounts.d?.data?.length ?? 0) + ' found' : appAccounts.error}`);
     if (appAccounts.d?.data?.[0]?.id) return { wabaId: String(appAccounts.d.data[0].id), appId, tried };
   }
+  // Phone-number node: try every field that might carry the account id
+  const phoneId = String((creds as any).phoneNumberId ?? '');
+  if (phoneId) {
+    for (const field of ['business_account_id', 'whatsapp_business_account_id', 'account_id', 'business_id', 'owner_business_info']) {
+      const r = await graph(`${phoneId}?fields=${field}`, { headers: auth });
+      tried.push(`phone.${field}: ${r.ok ? JSON.stringify(r.d[field] ?? r.d) : r.error}`);
+      const v = r.d?.[field];
+      if (r.ok && v && typeof v === 'string' && /^\d+$/.test(v)) return { wabaId: v, appId, tried };
+      if (r.ok && v?.id) return { wabaId: String(v.id), appId, tried };
+    }
+  }
   const direct = await graph('me/whatsapp_business_accounts?fields=id,name', { headers: auth });
   tried.push(`me/whatsapp_business_accounts: ${direct.ok ? (direct.d?.data?.length ?? 0) + ' found' : direct.error}`);
   if (direct.d?.data?.[0]?.id) return { wabaId: String(direct.d.data[0].id), appId, tried };
@@ -170,7 +181,7 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       const auth = { authorization: `Bearer ${creds.accessToken}` };
       // 1) Discover + subscribe WABA
       let wabaId = String(parseSettings(storeRow.settingsJson).wabaId ?? '').replace(/\D/g, '');
-      if (!wabaId) { const f = await discoverWaba(env, creds); wabaId = f.wabaId; steps.push({ step: 'Find WABA ID', ok: !!wabaId, detail: wabaId || f.tried.join(' · ') }); }
+      if (!wabaId) { const f = await discoverWaba(env, { ...creds, phoneNumberId } as any); wabaId = f.wabaId; steps.push({ step: 'Find WABA ID', ok: !!wabaId, detail: wabaId || f.tried.join(' · ') }); }
       if (wabaId) {
         const r = await fetch(`https://graph.facebook.com/v21.0/${wabaId}/subscribed_apps`, { method: 'POST', headers: auth });
         const d = (await r.json().catch(() => ({}))) as any;
@@ -752,7 +763,7 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       const { getWhatsAppCredentials } = await import('@/lib/whatsapp-credentials');
       const creds = storeRow?.whatsappPhoneNumberId ? await getWhatsAppCredentials(env, storeRow.whatsappPhoneNumberId ?? '') : null;
       if (!creds) return json({ wabaId: '', tried: ['not connected'] });
-      const found = await discoverWaba(env, creds);
+      const found = await discoverWaba(env, { ...creds, phoneNumberId: storeRow?.whatsappPhoneNumberId ?? '' } as any);
       if (found.wabaId && storeRow) {
         const settings = parseSettings(storeRow.settingsJson); settings.wabaId = found.wabaId;
         await db.update(schema.stores).set({ settingsJson: JSON.stringify(settings) }).where(eq(schema.stores.id, storeId!)).catch(() => {});
@@ -773,7 +784,7 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       const steps: { step: string; ok: boolean; detail: string }[] = [];
       const auth = { authorization: `Bearer ${creds.accessToken}` };
       if (!wabaId) {
-        const found = await discoverWaba(env, creds);
+        const found = await discoverWaba(env, { ...creds, phoneNumberId: storeRow?.whatsappPhoneNumberId ?? '' } as any);
         wabaId = found.wabaId;
         steps.push({ step: 'Find WhatsApp Business Account ID', ok: !!wabaId, detail: wabaId ? `Found automatically: ${wabaId}` : `Meta did not expose it to this token. Tried: ${found.tried.join(' · ')}` });
       }
