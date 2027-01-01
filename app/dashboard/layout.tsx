@@ -3,7 +3,7 @@ import * as React from 'react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { supabase } from '@/lib/supabase';
-import { LayoutDashboard, MessagesSquare, CalendarCheck, ShoppingBag, Package, BookOpen, FileText, Users, FlaskConical, Settings, CreditCard, ShieldCheck, Menu, X, LogOut, MessageCircle } from 'lucide-react';
+import { LayoutDashboard, MessagesSquare, CalendarCheck, ShoppingBag, Package, BookOpen, FileText, Users, FlaskConical, Settings, CreditCard, ShieldCheck, Menu, X, LogOut, MessageCircle, Activity } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { LangToggle, Loading } from '@/components/shared';
 import { useLanguage, type TKey } from '@/lib/i18n';
@@ -21,6 +21,7 @@ const NAV: { href: string; key: TKey; icon: typeof LayoutDashboard }[] = [
   { href: '/dashboard/contacts', key: 'contacts', icon: Users },
   { href: '/dashboard/simulator', key: 'simulator', icon: FlaskConical },
   { href: '/dashboard/whatsapp', key: 'whatsappSettings', icon: MessageCircle },
+  { href: '/dashboard/webhook-logs', key: 'webhookLogs', icon: Activity },
   { href: '/dashboard/settings', key: 'settings', icon: Settings },
   { href: '/dashboard/billing', key: 'billing', icon: CreditCard },
 ];

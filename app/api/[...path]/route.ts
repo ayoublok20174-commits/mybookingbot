@@ -529,6 +529,35 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       return json({ ok: true });
     }
 
+    // ---- Webhook logs (own store, last 20) ----
+    if (route === 'webhook-logs' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      const { desc, or } = await import('drizzle-orm');
+      const storeRow = (await db.select().from(schema.stores).where(eq(schema.stores.id, storeId!)).limit(1))[0];
+      const rows = await db.select().from(schema.webhookLogs)
+        .where(or(eq(schema.webhookLogs.storeId, storeId!),
+          storeRow?.whatsappPhoneNumberId ? eq(schema.webhookLogs.phoneNumberId, storeRow.whatsappPhoneNumberId) : eq(schema.webhookLogs.storeId, storeId!),
+          eq(schema.webhookLogs.storeId, '')))
+        .orderBy(desc(schema.webhookLogs.createdAt)).limit(20);
+      return json({ logs: rows });
+    }
+    // ---- WhatsApp status: test SAVED token against Meta (server-side, token never returned) ----
+    if (route === 'whatsapp-status' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      const storeRow = (await db.select().from(schema.stores).where(eq(schema.stores.id, storeId!)).limit(1))[0];
+      const { getWhatsAppCredentials } = await import('@/lib/whatsapp-credentials');
+      const creds = storeRow?.whatsappPhoneNumberId ? await getWhatsAppCredentials(env, storeRow.whatsappPhoneNumberId ?? '') : null;
+      if (!creds) return json({ connected: false });
+      let metaOk = false; let metaError = ''; let display = '';
+      try {
+        const r = await fetch(`https://graph.facebook.com/v21.0/${encodeURIComponent(storeRow!.whatsappPhoneNumberId ?? '')}?fields=display_phone_number,verified_name`,
+          { headers: { authorization: `Bearer ${creds.accessToken}` } });
+        const d = (await r.json().catch(() => ({}))) as any;
+        metaOk = r.ok; display = d.display_phone_number ?? ''; metaError = d.error?.message ?? '';
+      } catch (err) { metaError = err instanceof Error ? err.message : 'network'; }
+      return json({ connected: true, hasAppSecret: !!creds.appSecret, tokenValid: metaOk, displayPhoneNumber: display, metaError });
+    }
+
     // ---- WhatsApp Settings: test pasted credentials against Meta (no save) ----
     if (route === 'whatsapp-test' && method === 'POST') {
       const e = needStore(); if (e) return e;

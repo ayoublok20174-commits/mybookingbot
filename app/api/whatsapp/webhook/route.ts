@@ -31,6 +31,13 @@ import { getWhatsAppCredentials, verifyWhatsAppToken } from '@/lib/whatsapp-cred
 
 export const dynamic = 'force-dynamic';
 
+async function logWebhook(storeId: string, phoneNumberId: string, fromNumber: string, status: string, reason = '') {
+  try {
+    const { db } = await ensureReady();
+    await db.insert(schema.webhookLogs).values({ id: uid(), storeId, phoneNumberId, fromNumber, status, reason: reason.slice(0, 300), createdAt: nowISO() });
+  } catch { /* diagnostics must never break the webhook */ }
+}
+
 export async function GET(req: NextRequest) {
   const env = await getEnv();
   const cfg = whatsappConfig(env);
@@ -39,8 +46,10 @@ export async function GET(req: NextRequest) {
   const challenge = req.nextUrl.searchParams.get('hub.challenge');
   if (mode === 'subscribe' && challenge && token &&
       ((cfg.verifyToken && token === cfg.verifyToken) || (await verifyWhatsAppToken(env, token)))) {
+    await logWebhook('', '', '', 'verify_ok', 'Meta verified the callback URL');
     return new Response(challenge, { status: 200, headers: { 'content-type': 'text/plain' } });
   }
+  await logWebhook('', '', '', 'verify_failed', 'Verify Token mismatch');
   return new Response('Forbidden', { status: 403 });
 }
 
@@ -65,13 +74,18 @@ export async function POST(req: NextRequest) {
   const appSecret = storeCreds?.appSecret || cfg.appSecret;
   if (appSecret) {
     const ok = await verifySignature(raw, req.headers.get('x-hub-signature-256'), appSecret);
-    if (!ok) return new Response('Invalid signature', { status: 401 });
+    if (!ok) {
+      await logWebhook(storeCreds?.storeId ?? '', firstPhoneId ?? '', '', 'rejected_signature',
+        'App Secret mismatch: the saved App Secret does not match the Meta app sending this message. Re-copy it from Meta > App Settings > Basic.');
+      return new Response('Invalid signature', { status: 401 });
+    }
   } else if (!isLocalEnv(env)) {
     // Record WHY so the owner/settings can diagnose (missing App Secret = bot cannot reply).
     try {
       const { db } = await ensureReady();
       const st = firstPhoneId ? (await db.select().from(schema.stores).where(eq(schema.stores.whatsappPhoneNumberId, firstPhoneId)).limit(1))[0] : undefined;
       if (st) await db.insert(schema.messageLog).values({ id: uid(), storeId: st.id, toNumber: '', type: 'webhook', status: 'failed_no_app_secret', sentAt: nowISO() });
+      await logWebhook(st?.id ?? '', firstPhoneId ?? '', '', 'rejected_no_app_secret', 'No App Secret saved for this store');
     } catch { /* diagnostics only */ }
     // Public deploy without APP_SECRET: anyone could forge inbound
     // messages/bookings. Fail closed; set APP_SECRET (Meta app secret).
@@ -87,7 +101,10 @@ export async function POST(req: NextRequest) {
       const value = change.value ?? {};
       const messages = (value.messages as WaMessage[] | undefined) ?? [];
       // value.statuses (delivered/read/failed) and system events: ignored.
-      if (!messages.length) continue;
+      if (!messages.length) {
+        await logWebhook('', (value.metadata as { phone_number_id?: string } | undefined)?.phone_number_id ?? '', '', 'status_only', 'Delivery/read status event from Meta (not a customer message)');
+        continue;
+      }
       const phoneNumberId = (value.metadata as { phone_number_id?: string } | undefined)?.phone_number_id;
       const profileName = (value.contacts as { profile?: { name?: string } }[] | undefined)?.[0]?.profile?.name ?? '';
       // Resolve tenant by phone_number_id. The single-store fallback only
@@ -112,7 +129,10 @@ export async function POST(req: NextRequest) {
         if (all.length === 1 && !all[0].whatsappPhoneNumberId) store = all[0];
         else if (phoneNumberId) console.error('[webhook] no store for phone_number_id', phoneNumberId);
       }
-      if (!store) continue;
+      if (!store) {
+        await logWebhook('', phoneNumberId ?? '', messages[0]?.from ?? '', 'no_store', 'No store connected with this Phone Number ID');
+        continue;
+      }
 
       for (const msg of messages) {
         if (!msg.id || !msg.from) continue;
@@ -120,7 +140,8 @@ export async function POST(req: NextRequest) {
         const inserted = await db.insert(schema.webhookDedup)
           .values({ whatsappMessageId: msg.id, storeId: store.id, processedAt: nowISO() })
           .onConflictDoNothing().returning();
-        if (!inserted.length) continue;
+        if (!inserted.length) { await logWebhook(store.id, phoneNumberId ?? '', msg.from, 'duplicate', 'Same WhatsApp message delivered twice by Meta; ignored'); continue; }
+        await logWebhook(store.id, phoneNumberId ?? '', msg.from, 'received', `Customer message type: ${msg.type}`);
 
         let contact = (await db.select().from(schema.contacts)
           .where(and(eq(schema.contacts.storeId, store.id), eq(schema.contacts.phone, msg.from))).limit(1))[0];
@@ -239,6 +260,9 @@ async function deliver(
         if (r.ok) continue;
       }
     }
-    await queueSend(db, env, store, to, reply.body, { lastCustomerMessageAt: nowISO() });
+    const r = await queueSend(db, env, store, to, reply.body, { lastCustomerMessageAt: nowISO() });
+    await logWebhook(store.id, store.whatsappPhoneNumberId ?? '', to, r.ok ? 'replied' : 'send_failed',
+      r.ok ? 'Bot reply sent to customer on WhatsApp' : `WhatsApp send failed: ${r.error ?? r.code ?? 'unknown'} (token expired or recipient not in test list?)`);
   }
+  if (!replies.length) await logWebhook(store.id, store.whatsappPhoneNumberId ?? '', to, 'no_reply', 'Bot produced no reply (bot off, human takeover, or handoff pending)');
 }

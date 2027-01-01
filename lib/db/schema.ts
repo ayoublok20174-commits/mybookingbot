@@ -218,3 +218,13 @@ export const mediaReplies = sqliteTable('media_replies', {
   base64: text('base64').notNull().default(''),
   createdAt: text('created_at').notNull(),
 });
+
+export const webhookLogs = sqliteTable('webhook_logs', {
+  id: text('id').primaryKey(),
+  storeId: text('store_id').default(''),
+  phoneNumberId: text('phone_number_id').default(''),
+  fromNumber: text('from_number').default(''),
+  status: text('status').notNull(), // received|replied|rejected_signature|rejected_no_app_secret|no_store|duplicate|send_failed|status_only|verify_ok|verify_failed
+  reason: text('reason').default(''),
+  createdAt: text('created_at').notNull(),
+});
