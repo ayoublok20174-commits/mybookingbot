@@ -576,7 +576,7 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       };
       const auth = { authorization: `Bearer ${creds.accessToken}` };
       // 1) Token valid + phone number reachable?
-      const phone = await graph(`${storeRow!.whatsappPhoneNumberId}?fields=display_phone_number,verified_name,whatsapp_business_account`, { headers: auth });
+      const phone = await graph(`${storeRow!.whatsappPhoneNumberId}?fields=display_phone_number,verified_name`, { headers: auth });
       steps.push({ step: 'Access Token', ok: phone.ok, detail: phone.ok ? `Valid — ${phone.d.display_phone_number ?? ''}` : `Meta rejected the token: ${phone.error}. Paste a fresh token in WhatsApp Settings.` });
       // 2) Find Meta app id from the token
       const app = await graph('app?fields=id,name', { headers: auth });
@@ -596,8 +596,23 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       } else {
         steps.push({ step: 'Webhook callback URL', ok: false, detail: !creds.appSecret ? 'App Secret missing in WhatsApp Settings' : 'Skipped (no app id)' });
       }
-      // 4) Subscribe app to the WhatsApp Business Account
-      const wabaId = phone.d?.whatsapp_business_account?.id ? String(phone.d.whatsapp_business_account.id) : '';
+      // 4) Subscribe app to the WhatsApp Business Account.
+      // WABA id comes from debug_token granular scopes (target_ids).
+      let wabaId = '';
+      if (appId && creds.appSecret) {
+        const dbg = await graph(`debug_token?input_token=${encodeURIComponent(creds.accessToken)}&access_token=${encodeURIComponent(`${appId}|${creds.appSecret}`)}`);
+        const scopes = dbg.d?.data?.granular_scopes ?? [];
+        for (const sc of scopes) {
+          if (String(sc.scope ?? '').startsWith('whatsapp_business') && Array.isArray(sc.target_ids) && sc.target_ids.length) {
+            wabaId = String(sc.target_ids[0]); break;
+          }
+        }
+        if (!wabaId) {
+          const biz = await graph('me/businesses?fields=id,name', { headers: auth });
+          // businesses are not WABAs; only use debug_token target ids for subscription
+          void biz;
+        }
+      }
       if (wabaId) {
         const r = await graph(`${wabaId}/subscribed_apps`, { method: 'POST', headers: auth });
         steps.push({ step: 'App subscribed to your WhatsApp account', ok: r.ok, detail: r.ok ? 'Subscribed — Meta will now deliver messages to Siyola' : `Meta refused: ${r.error}` });
@@ -606,7 +621,7 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       }
       await db.insert(schema.webhookLogs).values({
         id: uid(), storeId: storeId!, phoneNumberId: storeRow!.whatsappPhoneNumberId ?? '', fromNumber: '',
-        status: steps.every((x) => x.ok) ? 'verify_ok' : 'verify_failed',
+        status: steps.every((x) => x.ok) ? 'verify_ok' : 'no_reply',
         reason: 'Auto-repair: ' + steps.map((x) => `${x.step}: ${x.ok ? 'OK' : 'FAILED'}`).join(' · '),
         createdAt: nowISO(),
       }).catch(() => {});
