@@ -597,27 +597,38 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
         steps.push({ step: 'Webhook callback URL', ok: false, detail: !creds.appSecret ? 'App Secret missing in WhatsApp Settings' : 'Skipped (no app id)' });
       }
       // 4) Subscribe app to the WhatsApp Business Account.
-      // WABA id comes from debug_token granular scopes (target_ids).
+      // Find the WABA id through every route Meta allows with this token.
       let wabaId = '';
+      const tried: string[] = [];
       if (appId && creds.appSecret) {
         const dbg = await graph(`debug_token?input_token=${encodeURIComponent(creds.accessToken)}&access_token=${encodeURIComponent(`${appId}|${creds.appSecret}`)}`);
         const scopes = dbg.d?.data?.granular_scopes ?? [];
+        tried.push(`token scopes: ${scopes.map((x: any) => x.scope).join(', ') || 'none'}`);
         for (const sc of scopes) {
-          if (String(sc.scope ?? '').startsWith('whatsapp_business') && Array.isArray(sc.target_ids) && sc.target_ids.length) {
-            wabaId = String(sc.target_ids[0]); break;
-          }
+          if (Array.isArray(sc.target_ids) && sc.target_ids.length) { wabaId = String(sc.target_ids[0]); break; }
         }
-        if (!wabaId) {
-          const biz = await graph('me/businesses?fields=id,name', { headers: auth });
-          // businesses are not WABAs; only use debug_token target ids for subscription
-          void biz;
+      }
+      if (!wabaId) {
+        const direct = await graph('me/whatsapp_business_accounts?fields=id,name', { headers: auth });
+        tried.push(`me/whatsapp_business_accounts: ${direct.ok ? (direct.d?.data?.length ?? 0) + ' found' : direct.error}`);
+        if (direct.d?.data?.[0]?.id) wabaId = String(direct.d.data[0].id);
+      }
+      if (!wabaId) {
+        const biz = await graph('me/businesses?fields=id,name', { headers: auth });
+        tried.push(`me/businesses: ${biz.ok ? (biz.d?.data?.length ?? 0) + ' found' : biz.error}`);
+        for (const b of biz.d?.data ?? []) {
+          for (const edge of ['owned_whatsapp_business_accounts', 'client_whatsapp_business_accounts']) {
+            const r = await graph(`${b.id}/${edge}?fields=id,name`, { headers: auth });
+            if (r.d?.data?.[0]?.id) { wabaId = String(r.d.data[0].id); break; }
+          }
+          if (wabaId) break;
         }
       }
       if (wabaId) {
         const r = await graph(`${wabaId}/subscribed_apps`, { method: 'POST', headers: auth });
-        steps.push({ step: 'App subscribed to your WhatsApp account', ok: r.ok, detail: r.ok ? 'Subscribed — Meta will now deliver messages to Siyola' : `Meta refused: ${r.error}` });
+        steps.push({ step: 'App subscribed to your WhatsApp account', ok: r.ok, detail: r.ok ? `Subscribed (WhatsApp Business Account ${wabaId}) — Meta will now deliver messages to Siyola` : `Meta refused: ${r.error}` });
       } else {
-        steps.push({ step: 'App subscribed to your WhatsApp account', ok: false, detail: 'Could not read the WhatsApp Business Account id from Meta with this token' });
+        steps.push({ step: 'App subscribed to your WhatsApp account', ok: false, detail: `Could not read the WhatsApp Business Account id with this token. Tried: ${tried.join(' · ')}. If you use a temporary token, generate it in WhatsApp > API Setup (it carries your WhatsApp account), paste it in WhatsApp Settings, then run Auto-repair again.` });
       }
       await db.insert(schema.webhookLogs).values({
         id: uid(), storeId: storeId!, phoneNumberId: storeRow!.whatsappPhoneNumberId ?? '', fromNumber: '',
