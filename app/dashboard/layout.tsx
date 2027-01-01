@@ -20,6 +20,7 @@ const NAV: { href: string; key: TKey; icon: typeof LayoutDashboard }[] = [
   { href: '/dashboard/templates', key: 'templates', icon: FileText },
   { href: '/dashboard/contacts', key: 'contacts', icon: Users },
   { href: '/dashboard/simulator', key: 'simulator', icon: FlaskConical },
+  { href: '/dashboard/whatsapp', key: 'whatsappSettings', icon: MessageCircle },
   { href: '/dashboard/settings', key: 'settings', icon: Settings },
   { href: '/dashboard/billing', key: 'billing', icon: CreditCard },
 ];

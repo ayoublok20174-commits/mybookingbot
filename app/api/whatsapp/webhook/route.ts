@@ -27,6 +27,7 @@ import { whatsappConfig, verifySignature, downloadMedia, queueSend, sendInteract
 import { getAIProvider } from '@/lib/ai/provider';
 import { extractText } from '@/lib/extract';
 import { processIncoming } from '@/lib/bot/engine';
+import { getWhatsAppCredentials, verifyWhatsAppToken } from '@/lib/whatsapp-credentials';
 
 export const dynamic = 'force-dynamic';
 
@@ -36,7 +37,8 @@ export async function GET(req: NextRequest) {
   const mode = req.nextUrl.searchParams.get('hub.mode');
   const token = req.nextUrl.searchParams.get('hub.verify_token');
   const challenge = req.nextUrl.searchParams.get('hub.challenge');
-  if (mode === 'subscribe' && cfg.verifyToken && token === cfg.verifyToken && challenge) {
+  if (mode === 'subscribe' && challenge && token &&
+      ((cfg.verifyToken && token === cfg.verifyToken) || (await verifyWhatsAppToken(env, token)))) {
     return new Response(challenge, { status: 200, headers: { 'content-type': 'text/plain' } });
   }
   return new Response('Forbidden', { status: 403 });
@@ -56,8 +58,13 @@ export async function POST(req: NextRequest) {
   const raw = await req.text();
   const env = await getEnv();
   const cfg = whatsappConfig(env);
-  if (cfg.appSecret) {
-    const ok = await verifySignature(raw, req.headers.get('x-hub-signature-256'), cfg.appSecret);
+  let parsed: { entry?: { changes?: { value?: Record<string, unknown> }[] }[] } | null = null;
+  try { parsed = JSON.parse(raw); } catch { /* handled below */ }
+  const firstPhoneId = (parsed?.entry?.[0]?.changes?.[0]?.value?.metadata as { phone_number_id?: string } | undefined)?.phone_number_id;
+  const storeCreds = await getWhatsAppCredentials(env, firstPhoneId);
+  const appSecret = storeCreds?.appSecret || cfg.appSecret;
+  if (appSecret) {
+    const ok = await verifySignature(raw, req.headers.get('x-hub-signature-256'), appSecret);
     if (!ok) return new Response('Invalid signature', { status: 401 });
   } else if (!isLocalEnv(env)) {
     // Public deploy without APP_SECRET: anyone could forge inbound
@@ -65,8 +72,8 @@ export async function POST(req: NextRequest) {
     console.error('[webhook] APP_SECRET not set on a public deploy — rejecting unsigned webhook.');
     return new Response('Webhook signature not configured', { status: 401 });
   }
-  let payload: { entry?: { changes?: { value?: Record<string, unknown> }[] }[] };
-  try { payload = JSON.parse(raw); } catch { return Response.json({ ok: true }); }
+  if (!parsed) return Response.json({ ok: true });
+  const payload = parsed;
 
   const { db } = await ensureReady();
   for (const entry of payload.entry ?? []) {
@@ -84,6 +91,16 @@ export async function POST(req: NextRequest) {
       let store = phoneNumberId
         ? (await db.select().from(schema.stores).where(eq(schema.stores.whatsappPhoneNumberId, phoneNumberId)).limit(1))[0]
         : undefined;
+      if (!store && phoneNumberId) {
+        const creds = await getWhatsAppCredentials(env, phoneNumberId);
+        if (creds) {
+          store = (await db.select().from(schema.stores).where(eq(schema.stores.id, creds.storeId)).limit(1))[0];
+          if (store && !store.whatsappPhoneNumberId) {
+            await db.update(schema.stores).set({ whatsappPhoneNumberId: phoneNumberId }).where(eq(schema.stores.id, store.id));
+            store = { ...store, whatsappPhoneNumberId: phoneNumberId };
+          }
+        }
+      }
       if (!store) {
         const all = await db.select().from(schema.stores).limit(2);
         if (all.length === 1 && !all[0].whatsappPhoneNumberId) store = all[0];
@@ -144,7 +161,7 @@ export async function POST(req: NextRequest) {
         // ---- media messages (no debounce) ----
         const ai = await getAIProvider(env);
         if (msg.type === 'image' && msg.image) {
-          const media = await downloadMedia(env, msg.image.id);
+          const media = await downloadMedia(env, msg.image.id, phoneNumberId);
           const result = await processIncoming(db, env, {
             store, contact, conversation, type: 'image', body: textBody,
             mediaBase64: media.base64, mimeType: media.mimeType ?? msg.image.mime_type,
@@ -153,7 +170,7 @@ export async function POST(req: NextRequest) {
           await deliver(db, env, store, contact.phone, result.replies);
         } else if ((msg.type === 'audio' || msg.type === 'voice') && (msg.audio ?? msg.voice)) {
           const audio = (msg.audio ?? msg.voice)!;
-          const media = await downloadMedia(env, audio.id);
+          const media = await downloadMedia(env, audio.id, phoneNumberId);
           let transcript = '';
           if (media.ok && media.base64) {
             const tr = await ai.transcribe(media.base64, media.mimeType ?? audio.mime_type ?? 'audio/ogg').catch(() => ({ ok: false } as const));
@@ -166,7 +183,7 @@ export async function POST(req: NextRequest) {
           });
           await deliver(db, env, store, contact.phone, result.replies);
         } else if (msg.type === 'document' && msg.document) {
-          const media = await downloadMedia(env, msg.document.id);
+          const media = await downloadMedia(env, msg.document.id, phoneNumberId);
           let extracted = '';
           if (media.ok && media.base64) {
             const ex = await extractText({ base64: media.base64, mimeType: media.mimeType ?? msg.document.mime_type, fileName: msg.document.filename, env });

@@ -11,6 +11,7 @@ import { eq, and } from 'drizzle-orm';
 import { schema, type DB } from './db';
 import type { SiyolaEnv } from './env';
 import { uid, nowISO, monthKey, within24h, bytesToBase64, base64ToBytes, normalizePhone } from './util';
+import { getWhatsAppCredentials } from './whatsapp-credentials';
 
 export type StoreRow = typeof schema.stores.$inferSelect;
 export interface SendResult { ok: boolean; demo?: boolean; code?: string; error?: string; whatsappMessageId?: string; queued?: boolean }
@@ -57,7 +58,10 @@ async function currentUsage(db: DB, storeId: string, month: string) {
 }
 
 async function graphSend(env: SiyolaEnv, store: StoreRow, payload: Record<string, unknown>): Promise<SendResult> {
-  const cfg = whatsappConfig(env, store);
+  const creds = await getWhatsAppCredentials(env, store.whatsappPhoneNumberId);
+  const cfg = creds
+    ? { ...whatsappConfig(env, store), token: creds.accessToken, phoneNumberId: store.whatsappPhoneNumberId }
+    : whatsappConfig(env, store);
   if (!cfg.token || !cfg.phoneNumberId) {
     console.log('[whatsapp:demo]', JSON.stringify(payload).slice(0, 300));
     return { ok: true, demo: true };
@@ -183,7 +187,10 @@ export async function sendAudio(
   if (opts.lastCustomerMessageAt !== undefined && !within24h(opts.lastCustomerMessageAt)) {
     return { ok: false, code: 'OUTSIDE_24H', error: 'Outside the 24-hour window.' };
   }
-  const cfg = whatsappConfig(env, store);
+  const creds = await getWhatsAppCredentials(env, store.whatsappPhoneNumberId);
+  const cfg = creds
+    ? { ...whatsappConfig(env, store), token: creds.accessToken, phoneNumberId: store.whatsappPhoneNumberId }
+    : whatsappConfig(env, store);
   if (!cfg.token || !cfg.phoneNumberId) return { ok: true, demo: true };
   try {
     const ext = mimeType.includes('ogg') ? 'ogg' : mimeType.includes('wav') ? 'wav' : 'mp3';
@@ -209,9 +216,10 @@ export async function sendAudio(
 
 /** Download inbound media (two-step: metadata → signed URL) as base64. */
 export async function downloadMedia(
-  env: SiyolaEnv, mediaId: string,
+  env: SiyolaEnv, mediaId: string, phoneNumberId?: string,
 ): Promise<{ ok: boolean; base64?: string; mimeType?: string; error?: string }> {
-  const cfg = whatsappConfig(env);
+  const creds = await getWhatsAppCredentials(env, phoneNumberId);
+  const cfg = creds ? { ...whatsappConfig(env), token: creds.accessToken } : whatsappConfig(env);
   if (!cfg.token) return { ok: false, error: 'no WHATSAPP_TOKEN (demo)' };
   try {
     const metaRes = await fetch(`${GRAPH}/${mediaId}`, { headers: { authorization: `Bearer ${cfg.token}` } });

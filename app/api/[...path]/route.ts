@@ -501,6 +501,24 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       }
     }
 
+    // ---- WhatsApp Settings: test pasted credentials against Meta (no save) ----
+    if (route === 'whatsapp-test' && method === 'POST') {
+      const e = needStore(); if (e) return e;
+      const b = await body(req);
+      const phoneNumberId = str(b.phoneNumberId).trim(); const accessToken = str(b.accessToken).trim();
+      if (!/^\d{5,}$/.test(phoneNumberId) || accessToken.length < 20) {
+        return err('Paste your Phone Number ID (numbers only) and your Access Token first.');
+      }
+      try {
+        const res = await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}?fields=display_phone_number,verified_name`, {
+          headers: { authorization: `Bearer ${accessToken}` },
+        });
+        const data = (await res.json().catch(() => ({}))) as { display_phone_number?: string; verified_name?: string; error?: { message?: string } };
+        if (!res.ok) return err(data.error?.message || 'Meta rejected these details. Check the Phone Number ID and Access Token.', 400, 'META_REJECTED');
+        return json({ ok: true, displayPhoneNumber: data.display_phone_number ?? '', verifiedName: data.verified_name ?? '' });
+      } catch { return err('Could not reach Meta to test. Try again.', 502, 'META_UNREACHABLE'); }
+    }
+
     // ---- settings ----
     if (route === 'settings' && method === 'GET') {
       const e = needStore(); if (e) return e;
