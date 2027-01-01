@@ -79,6 +79,43 @@ async function onboarding(db: DB, env: SiyolaEnv, store: typeof schema.stores.$i
   };
 }
 
+
+/** Discover the WhatsApp Business Account id using saved credentials (server-side only). */
+async function discoverWaba(env: any, creds: { accessToken: string; appSecret?: string | null }) {
+  const tried: string[] = [];
+  const graph = async (path: string, init?: RequestInit) => {
+    const r = await fetch(`https://graph.facebook.com/v21.0/${path}`, init);
+    const d = (await r.json().catch(() => ({}))) as any;
+    return { ok: r.ok, d, error: d?.error?.message ?? '' };
+  };
+  const auth = { authorization: `Bearer ${creds.accessToken}` };
+  const app = await graph('app?fields=id,name', { headers: auth });
+  const appId = app.d?.id ? String(app.d.id) : '';
+  if (appId && creds.appSecret) {
+    const dbg = await graph(`debug_token?input_token=${encodeURIComponent(creds.accessToken)}&access_token=${encodeURIComponent(`${appId}|${creds.appSecret}`)}`);
+    const scopes = dbg.d?.data?.granular_scopes ?? [];
+    tried.push(`token scopes: ${scopes.map((x: any) => x.scope).join(', ') || 'none'}`);
+    for (const sc of scopes) {
+      if (Array.isArray(sc.target_ids) && sc.target_ids.length) return { wabaId: String(sc.target_ids[0]), appId, tried };
+    }
+    const appAccounts = await graph(`${appId}/whatsapp_business_accounts?access_token=${encodeURIComponent(`${appId}|${creds.appSecret}`)}`);
+    tried.push(`app whatsapp accounts: ${appAccounts.ok ? (appAccounts.d?.data?.length ?? 0) + ' found' : appAccounts.error}`);
+    if (appAccounts.d?.data?.[0]?.id) return { wabaId: String(appAccounts.d.data[0].id), appId, tried };
+  }
+  const direct = await graph('me/whatsapp_business_accounts?fields=id,name', { headers: auth });
+  tried.push(`me/whatsapp_business_accounts: ${direct.ok ? (direct.d?.data?.length ?? 0) + ' found' : direct.error}`);
+  if (direct.d?.data?.[0]?.id) return { wabaId: String(direct.d.data[0].id), appId, tried };
+  const biz = await graph('me/businesses?fields=id,name', { headers: auth });
+  tried.push(`me/businesses: ${biz.ok ? (biz.d?.data?.length ?? 0) + ' found' : biz.error}`);
+  for (const b of biz.d?.data ?? []) {
+    for (const edge of ['owned_whatsapp_business_accounts', 'client_whatsapp_business_accounts']) {
+      const r = await graph(`${b.id}/${edge}?fields=id,name`, { headers: auth });
+      if (r.d?.data?.[0]?.id) return { wabaId: String(r.d.data[0].id), appId, tried };
+    }
+  }
+  return { wabaId: '', appId, tried };
+}
+
 export async function GET(req: NextRequest, { params }: { params: { path: string[] } }) { return handle(req, params.path); }
 export async function POST(req: NextRequest, { params }: { params: { path: string[] } }) { return handle(req, params.path); }
 export async function PATCH(req: NextRequest, { params }: { params: { path: string[] } }) { return handle(req, params.path); }
@@ -639,11 +676,28 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       return json({ steps });
     }
 
+    // ---- Auto-discover WABA ID from saved token (owner never searches) ----
+    if (route === 'whatsapp-waba' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      const storeRow = (await db.select().from(schema.stores).where(eq(schema.stores.id, storeId!)).limit(1))[0];
+      const saved = String(parseSettings(storeRow?.settingsJson).wabaId ?? '').replace(/\D/g, '');
+      if (saved) return json({ wabaId: saved, source: 'saved' });
+      const { getWhatsAppCredentials } = await import('@/lib/whatsapp-credentials');
+      const creds = storeRow?.whatsappPhoneNumberId ? await getWhatsAppCredentials(env, storeRow.whatsappPhoneNumberId ?? '') : null;
+      if (!creds) return json({ wabaId: '', tried: ['not connected'] });
+      const found = await discoverWaba(env, creds);
+      if (found.wabaId && storeRow) {
+        const settings = parseSettings(storeRow.settingsJson); settings.wabaId = found.wabaId;
+        await db.update(schema.stores).set({ settingsJson: JSON.stringify(settings) }).where(eq(schema.stores.id, storeId!)).catch(() => {});
+      }
+      return json({ wabaId: found.wabaId, tried: found.tried });
+    }
+
     // ---- One-click live test (safe form in dashboard; uses saved credentials) ----
     if (route === 'whatsapp-live-test' && method === 'POST') {
       const e = needStore(); if (e) return e;
       const body = await req.json().catch(() => ({})) as any;
-      const wabaId = str(body.wabaId).replace(/\D/g, '');
+      let wabaId = str(body.wabaId).replace(/\D/g, '');
       const to = str(body.to).replace(/[^+\d]/g, '');
       const storeRow = (await db.select().from(schema.stores).where(eq(schema.stores.id, storeId!)).limit(1))[0];
       const { getWhatsAppCredentials } = await import('@/lib/whatsapp-credentials');
@@ -651,6 +705,11 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       if (!creds || !storeRow) return err('Connect WhatsApp first above.', 400, 'NOT_CONNECTED');
       const steps: { step: string; ok: boolean; detail: string }[] = [];
       const auth = { authorization: `Bearer ${creds.accessToken}` };
+      if (!wabaId) {
+        const found = await discoverWaba(env, creds);
+        wabaId = found.wabaId;
+        steps.push({ step: 'Find WhatsApp Business Account ID', ok: !!wabaId, detail: wabaId ? `Found automatically: ${wabaId}` : `Meta did not expose it to this token. Tried: ${found.tried.join(' · ')}` });
+      }
       if (wabaId) {
         const r = await fetch(`https://graph.facebook.com/v21.0/${wabaId}/subscribed_apps`, { method: 'POST', headers: auth });
         const d = (await r.json().catch(() => ({}))) as any;

@@ -27,6 +27,14 @@ export default function WhatsAppSettingsPage() {
   const [testTo, setTestTo] = React.useState('');
   const [testSteps, setTestSteps] = React.useState<any[] | null>(null);
   const [testing, setTesting] = React.useState(false);
+  const [wabaNote, setWabaNote] = React.useState('');
+  React.useEffect(() => {
+    if (!connected) return;
+    api<any>('/api/whatsapp-waba').then((r) => {
+      if (r.wabaId) { setWabaId(r.wabaId); setWabaNote('✅ Found automatically from your saved token — you do not need to search.'); }
+      else setWabaNote('Meta did not expose the account ID to this token automatically. You can still run the test; Siyola will try again on the server.');
+    }).catch(() => {});
+  }, [connected]);
 
   const load = React.useCallback(async () => {
     setLoading(true); setError(null);
@@ -182,7 +190,7 @@ export default function WhatsAppSettingsPage() {
           <div className="space-y-1.5">
             <Label htmlFor="waba-id">WhatsApp Business Account ID</Label>
             <Input id="waba-id" inputMode="numeric" placeholder="e.g. 123456789012345" value={wabaId} onChange={(e) => setWabaId(e.target.value)} />
-            <p className="text-xs text-slate-500">Meta → WhatsApp → API Setup shows it as “WhatsApp Business Account ID”, or Business Settings → WhatsApp Accounts. It is an ID, not a secret.</p>
+            <p className="text-xs text-slate-500">{wabaNote || 'Siyola fills this automatically from your saved token.'}</p>
           </div>
           <div className="space-y-1.5">
             <Label>Your personal WhatsApp number (to receive the test reply)</Label>
