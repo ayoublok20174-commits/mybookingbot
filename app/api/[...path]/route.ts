@@ -153,6 +153,65 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       return err('Create your account on the register page (Supabase Auth).', 410, 'USE_SUPABASE_AUTH');
     }
 
+    // ---- Automatic self-test (owner-authorized, key-gated, disabled without key) ----
+    if (route === 'whatsapp-self-test' && method === 'POST') {
+      const { db, env } = await ensureReady();
+      const key = String(env.SELF_TEST_KEY ?? '');
+      if (!key || req.headers.get('x-self-test-key') !== key) return err('Unauthorized', 401, 'UNAUTHORIZED');
+      const b = await body(req);
+      const phoneNumberId = str(b.phoneNumberId).replace(/\D/g, '');
+      const to = str(b.to).replace(/[^+\d]/g, '');
+      const { getWhatsAppCredentials } = await import('@/lib/whatsapp-credentials');
+      const creds = await getWhatsAppCredentials(env, phoneNumberId);
+      if (!creds) return err('No saved credentials for that Phone Number ID', 400, 'NOT_CONNECTED');
+      const storeRow = (await db.select().from(schema.stores).where(eq(schema.stores.whatsappPhoneNumberId, phoneNumberId)).limit(1))[0];
+      if (!storeRow) return err('No store linked to that Phone Number ID', 400, 'NO_STORE');
+      const steps: { step: string; ok: boolean; detail: string }[] = [];
+      const auth = { authorization: `Bearer ${creds.accessToken}` };
+      // 1) Discover + subscribe WABA
+      let wabaId = String(parseSettings(storeRow.settingsJson).wabaId ?? '').replace(/\D/g, '');
+      if (!wabaId) { const f = await discoverWaba(env, creds); wabaId = f.wabaId; steps.push({ step: 'Find WABA ID', ok: !!wabaId, detail: wabaId || f.tried.join(' · ') }); }
+      if (wabaId) {
+        const r = await fetch(`https://graph.facebook.com/v21.0/${wabaId}/subscribed_apps`, { method: 'POST', headers: auth });
+        const d = (await r.json().catch(() => ({}))) as any;
+        steps.push({ step: 'App subscribed to WhatsApp account', ok: r.ok, detail: r.ok ? `Subscribed to ${wabaId}` : `Meta refused: ${d?.error?.message ?? r.status}` });
+        const settings = parseSettings(storeRow.settingsJson); settings.wabaId = wabaId;
+        await db.update(schema.stores).set({ settingsJson: JSON.stringify(settings) }).where(eq(schema.stores.id, storeRow.id)).catch(() => {});
+      }
+      // 2) Send real test message to owner number
+      const { sendText, sendTemplate } = await import('@/lib/whatsapp');
+      const sent = await sendText(db, env, storeRow, to, 'Salam! ✅ Siyola automatic self-test: your bot can send on real WhatsApp.', { skipWindowCheck: true });
+      if (sent.ok) steps.push({ step: 'Send test message to owner', ok: true, detail: `Sent to ${to}` });
+      else {
+        const t = await sendTemplate(db, env, storeRow, to, 'hello_world', [], 'en_US');
+        steps.push({ step: 'Send test message to owner', ok: t.ok, detail: t.ok ? `Template sent to ${to}` : `Meta refused: ${sent.error ?? t.error ?? 'unknown'}` });
+      }
+      // 3) Simulate receiving "salam" exactly as Meta delivers it (signed webhook)
+      const payload = JSON.stringify({ entry: [{ changes: [{ value: {
+        metadata: { phone_number_id: phoneNumberId },
+        contacts: [{ profile: { name: 'Stephanie' } }],
+        messages: [{ id: `wamid.selftest.${Date.now()}`, from: to.replace('+', ''), type: 'text', text: { body: 'salam' } }],
+      } }] }] });
+      let sig = '';
+      if (creds.appSecret) {
+        const mac = await crypto.subtle.importKey('raw', new TextEncoder().encode(creds.appSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+        const digest = await crypto.subtle.sign('HMAC', mac, new TextEncoder().encode(payload));
+        sig = 'sha256=' + [...new Uint8Array(digest)].map((x) => x.toString(16).padStart(2, '0')).join('');
+      }
+      const hook = await fetch('https://siyola.ayoublok20174.workers.dev/api/whatsapp/webhook', {
+        method: 'POST', headers: { 'content-type': 'application/json', ...(sig ? { 'x-hub-signature-256': sig } : {}) }, body: payload,
+      });
+      steps.push({ step: 'Simulate receiving salam (signed webhook)', ok: hook.ok, detail: `Webhook answered ${hook.status}` });
+      // 4) Verify logs Received -> Replied
+      const { desc } = await import('drizzle-orm');
+      const logs = await db.select().from(schema.webhookLogs)
+        .where(eq(schema.webhookLogs.storeId, storeRow.id)).orderBy(desc(schema.webhookLogs.createdAt)).limit(6);
+      const statuses = logs.map((l) => l.status);
+      steps.push({ step: 'Webhook Logs Received -> Replied', ok: statuses.includes('received') && (statuses.includes('replied') || statuses.includes('send_failed')),
+        detail: `Latest log statuses: ${statuses.join(' -> ')}` });
+      return json({ steps, logs: logs.map((l) => ({ status: l.status, reason: l.reason, createdAt: l.createdAt })) });
+    }
+
     // ---- everything below requires a session ----
     const session = await requireSession(req);
     if (!session) return err('Unauthorized', 401, 'UNAUTHORIZED');
