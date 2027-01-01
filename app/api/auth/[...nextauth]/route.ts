@@ -1,5 +1,4 @@
-import NextAuth from 'next-auth';
-import { authOptions } from '@/lib/auth';
-
-const handler = NextAuth(authOptions);
-export { handler as GET, handler as POST };
+import { NextResponse } from 'next/server';
+// Legacy NextAuth route removed: login is Supabase Auth now (see /login).
+export async function GET() { return NextResponse.json({ error: 'Use Supabase Auth login at /login' }, { status: 410 }); }
+export async function POST() { return NextResponse.json({ error: 'Use Supabase Auth login at /login' }, { status: 410 }); }
