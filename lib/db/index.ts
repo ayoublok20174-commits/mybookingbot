@@ -50,6 +50,7 @@ const DDL: string[] = [
   `CREATE TABLE IF NOT EXISTS templates (id text PRIMARY KEY NOT NULL, store_id text NOT NULL, name text NOT NULL, category text DEFAULT 'UTILITY' NOT NULL, language text DEFAULT 'en' NOT NULL, body text NOT NULL, status text DEFAULT 'draft' NOT NULL, meta_template_id text DEFAULT '', created_at text NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS support_tickets (id text PRIMARY KEY NOT NULL, store_id text NOT NULL, contact_id text, conversation_id text, subject text NOT NULL, description text DEFAULT '', status text DEFAULT 'open' NOT NULL, created_at text NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS handoff_tasks (id text PRIMARY KEY NOT NULL, store_id text NOT NULL, conversation_id text NOT NULL, contact_id text, reason text DEFAULT '', status text DEFAULT 'pending' NOT NULL, created_at text NOT NULL, resolved_at text)`,
+  `CREATE TABLE IF NOT EXISTS media_replies (id text PRIMARY KEY NOT NULL, store_id text NOT NULL, kind text NOT NULL, trigger text NOT NULL, file_name text DEFAULT '', mime_type text DEFAULT '', base64 text DEFAULT '' NOT NULL, created_at text NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS usage_counters (store_id text NOT NULL, month text NOT NULL, service_messages integer DEFAULT 0 NOT NULL, template_messages integer DEFAULT 0 NOT NULL, PRIMARY KEY (store_id, month))`,
 ];
 

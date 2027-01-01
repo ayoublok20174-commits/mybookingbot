@@ -207,3 +207,14 @@ export const usageCounters = sqliteTable('usage_counters', {
   serviceMessages: integer('service_messages').notNull().default(0),
   templateMessages: integer('template_messages').notNull().default(0),
 }, (t) => [primaryKey({ columns: [t.storeId, t.month] })]);
+
+export const mediaReplies = sqliteTable('media_replies', {
+  id: text('id').primaryKey(),
+  storeId: text('store_id').notNull(),
+  kind: text('kind').notNull(), // audio|pdf
+  trigger: text('trigger').notNull(), // comma-separated keywords
+  fileName: text('file_name').default(''),
+  mimeType: text('mime_type').default(''),
+  base64: text('base64').notNull().default(''),
+  createdAt: text('created_at').notNull(),
+});

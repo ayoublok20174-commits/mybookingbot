@@ -27,14 +27,14 @@ import {
 import { getAIProvider, type AIProvider } from '../ai/provider';
 import { retrieve } from '../rag';
 import { extractText } from '../extract';
-import { notifyOwner, sendTemplate, type StoreRow } from '../whatsapp';
+import { notifyOwner, sendTemplate, sendText, type StoreRow } from '../whatsapp';
 
 /** Free-form BCP-47-ish language tag, e.g. "en", "ar-MA", "es-MX", "ur", "zh-Hant". */
 export type Lang = string;
 export type ContactRow = typeof schema.contacts.$inferSelect;
 export type ConversationRow = typeof schema.conversations.$inferSelect;
 
-export interface BotReply { type: 'text' | 'audio' | 'interactive'; body: string; audioBase64?: string; mimeType?: string }
+export interface BotReply { type: 'text' | 'audio' | 'interactive' | 'document'; body: string; audioBase64?: string; documentBase64?: string; fileName?: string; mimeType?: string }
 export interface EngineResult {
   replies: BotReply[]; botStatus: string; confidence: number; intent: string; language: Lang;
 }
@@ -564,12 +564,27 @@ export async function processIncoming(db: DB, env: SiyolaEnv, input: Incoming): 
   };
   const say = (body: string): BotReply[] => [{ type: 'text', body }];
   const createHandoff = async (reason: string) => {
+    // Smart human routing: multiple agents, availability + round-robin.
+    const settings = parseSettings(store.settingsJson);
+    const agents = (Array.isArray(settings.humanAgents) ? settings.humanAgents : [])
+      .filter((a: any) => a && a.phone) as { name?: string; phone: string; available?: boolean; from?: string; to?: string }[];
+    let chosen: typeof agents[number] | undefined;
+    if (agents.length) {
+      const nowT = new Date().toLocaleTimeString('en-GB', { hour12: false, timeZone: store.timezone || 'UTC' }).slice(0, 5);
+      const available = agents.filter((a) => a.available !== false && (!a.from || !a.to || (a.from <= a.to ? nowT >= a.from && nowT <= a.to : nowT >= a.from || nowT <= a.to)));
+      const pool = available.length ? available : agents;
+      const last = typeof settings.lastHandoffIndex === 'number' ? settings.lastHandoffIndex : -1;
+      chosen = pool[(last + 1) % pool.length];
+      settings.lastHandoffIndex = (last + 1) % pool.length;
+      await db.update(schema.stores).set({ settingsJson: JSON.stringify(settings) }).where(eq(schema.stores.id, store.id)).catch(() => {});
+    }
     await db.insert(schema.handoffTasks).values({
       id: uid(), storeId: store.id, conversationId: conversation.id, contactId: contact.id,
-      reason, status: 'pending', createdAt: nowISO(),
+      reason: chosen ? `${reason} -> ${chosen.name || chosen.phone}` : reason, status: 'pending', createdAt: nowISO(),
     });
-    await notifyOwner(db, env, store, `Handoff needed (${reason})`,
-      `${contact.name || contact.phone}: "${rawText.slice(0, 200)}"`);
+    const alert = `Handoff needed (${reason})\n${contact.name || contact.phone}: "${rawText.slice(0, 200)}"`;
+    if (chosen) await sendText(db, env, store, chosen.phone, `🔔 ${alert}`, { skipWindowCheck: true }).catch(() => {});
+    else await notifyOwner(db, env, store, `Handoff needed (${reason})`, `${contact.name || contact.phone}: "${rawText.slice(0, 200)}"`);
   };
 
   // Bot OFF, or a human owns this conversation → stay silent.
@@ -880,6 +895,19 @@ export async function processIncoming(db: DB, env: SiyolaEnv, input: Incoming): 
     }
     if (state.step === 'browse' && !has(lower, GREET)) {
       // fall through to KB below; keep order flow open
+    }
+  }
+
+  // ---------- pre-made media replies (voice / PDF uploaded in Teach) ----------
+  if (input.type === 'text' && rawText) {
+    const media = await db.select().from(schema.mediaReplies).where(eq(schema.mediaReplies.storeId, store.id)).catch(() => []);
+    const lower = rawText.toLowerCase();
+    const hit = media.find((m) => m.trigger.split(',').map((x) => x.trim().toLowerCase()).filter(Boolean).some((k) => lower.includes(k)));
+    if (hit) {
+      return finish([hit.kind === 'audio'
+        ? { type: 'audio', body: hit.fileName || 'Voice message', audioBase64: hit.base64, mimeType: hit.mimeType || 'audio/ogg' }
+        : { type: 'document', body: hit.fileName || 'Document', documentBase64: hit.base64, fileName: hit.fileName || 'file.pdf', mimeType: hit.mimeType || 'application/pdf' }],
+        'bot', 1, 'media_reply');
     }
   }
 

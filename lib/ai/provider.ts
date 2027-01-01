@@ -73,13 +73,13 @@ export class GeminiProvider implements AIProvider {
   // 2026-01-14 (Google deprecations). Defaults below are their named
   // replacements; generate()/embed() also fall back across models on
   // 404/400 so a future retirement degrades gracefully instead of silently.
-  private get model() { return str(this.env, 'GEMINI_MODEL') || 'gemini-3.6-flash'; }
+  private get model() { return str(this.env, 'GEMINI_MODEL') || 'gemini-3.5-flash-lite'; }
   private get embedModel() { return str(this.env, 'GEMINI_EMBED_MODEL') || 'gemini-embedding-001'; }
   private get openaiKey() { return str(this.env, 'OPENAI_API_KEY'); }
 
   private async generate(parts: unknown[], system?: string, maxTokens = 1024): Promise<string | null> {
     if (!this.key) return null;
-    const models = [...new Set([this.model, 'gemini-3.6-flash', 'gemini-3.5-flash-lite', 'gemini-3.8-flash'])];
+    const models = [...new Set([this.model, 'gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-flash'])];
     for (const model of models) {
       try {
         const res = await fetch(

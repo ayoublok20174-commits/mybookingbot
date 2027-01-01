@@ -24,8 +24,9 @@ export default function BillingPage() {
   const current = String(data?.plan ?? 'starter').toLowerCase();
   // Plan prices are shown in neutral USD regardless of store currency.
   const plans = [
-    { id: 'starter', name: t('starter'), price: 19, feats: t('starterF') },
-    { id: 'pro', name: t('pro'), price: 39, feats: t('proF') },
+    { id: 'starter', name: 'Starter', price: 9, feats: '1 WhatsApp number · 1 AI agent · WhatsApp automation 24/7 · Bookings & orders · Teach your bot · 500 chats/month' },
+    { id: 'growth', name: 'Growth', price: 26, feats: '1 WhatsApp number · AI agent + human handoff · Bookings, orders & reminders · Catalog · Voice notes · 2,000 chats/month' },
+    { id: 'pro', name: t('pro'), price: 32, feats: '1 WhatsApp number · Smart human routing · Everything in Growth · Voice & PDF replies · Priority support · 5,000 chats/month' },
   ];
   const used = data?.usage?.serviceMessages ?? 0; const limit = data?.usage?.freeLimit ?? 1000;
   return (
@@ -46,7 +47,7 @@ export default function BillingPage() {
               </div>
             </CardContent>
           </Card>
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid gap-4 sm:grid-cols-3">
             {plans.map((p) => (
               <Card key={p.id} className={current === p.id ? 'border-brand-500 ring-2 ring-brand-100' : ''}>
                 <CardHeader>

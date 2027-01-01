@@ -23,7 +23,7 @@ import { eq, and } from 'drizzle-orm';
 import { ensureReady, schema } from '@/lib/db';
 import { getEnv, isLocalEnv } from '@/lib/env';
 import { uid, nowISO, parseJson } from '@/lib/util';
-import { whatsappConfig, verifySignature, downloadMedia, queueSend, sendInteractiveList, sendAudio } from '@/lib/whatsapp';
+import { whatsappConfig, verifySignature, downloadMedia, queueSend, sendInteractiveList, sendAudio, sendDocument } from '@/lib/whatsapp';
 import { getAIProvider } from '@/lib/ai/provider';
 import { extractText } from '@/lib/extract';
 import { processIncoming } from '@/lib/bot/engine';
@@ -67,6 +67,12 @@ export async function POST(req: NextRequest) {
     const ok = await verifySignature(raw, req.headers.get('x-hub-signature-256'), appSecret);
     if (!ok) return new Response('Invalid signature', { status: 401 });
   } else if (!isLocalEnv(env)) {
+    // Record WHY so the owner/settings can diagnose (missing App Secret = bot cannot reply).
+    try {
+      const { db } = await ensureReady();
+      const st = firstPhoneId ? (await db.select().from(schema.stores).where(eq(schema.stores.whatsappPhoneNumberId, firstPhoneId)).limit(1))[0] : undefined;
+      if (st) await db.insert(schema.messageLog).values({ id: uid(), storeId: st.id, toNumber: '', type: 'webhook', status: 'failed_no_app_secret', sentAt: nowISO() });
+    } catch { /* diagnostics only */ }
     // Public deploy without APP_SECRET: anyone could forge inbound
     // messages/bookings. Fail closed; set APP_SECRET (Meta app secret).
     console.error('[webhook] APP_SECRET not set on a public deploy — rejecting unsigned webhook.');
@@ -142,7 +148,7 @@ export async function POST(req: NextRequest) {
           state.debounce = debounce;
           await db.update(schema.conversations).set({ stateJson: JSON.stringify(state) }).where(eq(schema.conversations.id, conversation.id));
           const myVersion = debounce.version;
-          await new Promise((r) => setTimeout(r, 2000));
+          await new Promise((r) => setTimeout(r, 600));
           const fresh = (await db.select().from(schema.conversations).where(eq(schema.conversations.id, conversation.id)).limit(1))[0];
           const freshState = parseJson<Record<string, unknown>>(fresh?.stateJson, {});
           const freshDebounce = freshState.debounce as { version: number; buffer: string[] } | undefined;
@@ -206,7 +212,7 @@ export async function POST(req: NextRequest) {
 async function deliver(
   db: Awaited<ReturnType<typeof ensureReady>>['db'], env: Awaited<ReturnType<typeof getEnv>>,
   store: typeof schema.stores.$inferSelect, to: string,
-  replies: { type: string; body: string; audioBase64?: string; mimeType?: string }[],
+  replies: { type: string; body: string; audioBase64?: string; documentBase64?: string; fileName?: string; mimeType?: string }[],
 ) {
   for (const reply of replies) {
     if (reply.type === 'audio' && reply.audioBase64) {
@@ -214,6 +220,10 @@ async function deliver(
         { lastCustomerMessageAt: nowISO() });
       if (r.ok) continue;
       // fall through to text so the customer still gets the answer
+    }
+    if (reply.type === 'document' && reply.documentBase64) {
+      const r = await sendDocument(db, env, store, to, reply.documentBase64, reply.mimeType ?? 'application/pdf', reply.fileName ?? 'file.pdf');
+      if (r.ok) continue;
     }
     if (reply.type === 'interactive') {
       // Catalog: parse "N. Name — price" lines back into list rows.

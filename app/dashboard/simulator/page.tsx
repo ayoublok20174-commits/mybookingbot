@@ -10,8 +10,9 @@ import { PageHeader, StatusBadge } from '@/components/shared';
 import { useLanguage, type TKey } from '@/lib/i18n';
 import { api } from '@/lib/api-client';
 import { cn } from '@/lib/utils';
+import { PhoneInput } from '@/components/phone-input';
 
-interface Msg { from: 'customer' | 'bot'; body: string; type?: string }
+interface Msg { from: 'customer' | 'bot'; body: string; type?: string; audioBase64?: string; documentBase64?: string; fileName?: string; mimeType?: string }
 const PRESETS: { key: TKey; text: string }[] = [
   { key: 'presetGreeting', text: 'Hello! 👋' },
   { key: 'presetBooking', text: 'I want to book an appointment tomorrow at 10:00' },
@@ -22,7 +23,7 @@ const PRESETS: { key: TKey; text: string }[] = [
 ];
 export default function SimulatorPage() {
   const { t } = useLanguage();
-  const [name, setName] = React.useState('Test Customer'); const [phone, setPhone] = React.useState('+1 555 010 0001');
+  const [name, setName] = React.useState('Test Customer'); const [phone, setPhone] = React.useState('+15550100001');
   const [sessionId, setSessionId] = React.useState<string | undefined>(undefined);
   const [messages, setMessages] = React.useState<Msg[]>([]);
   const [input, setInput] = React.useState(''); const [meta, setMeta] = React.useState<any>(null);
@@ -38,7 +39,7 @@ export default function SimulatorPage() {
       if (res?.sessionId) setSessionId(res.sessionId);
       setMeta(res);
       const replies = Array.isArray(res?.replies) ? res.replies : [];
-      setMessages((m) => [...m, ...replies.map((r: any) => ({ from: 'bot' as const, body: r.body ?? String(r), type: r.type }))]);
+      setMessages((m) => [...m, ...replies.map((r: any) => ({ from: 'bot' as const, body: r.body ?? String(r), type: r.type, audioBase64: r.audioBase64, documentBase64: r.documentBase64, fileName: r.fileName, mimeType: r.mimeType }))]);
       if (replies.length === 0) setMessages((m) => [...m, { from: 'bot', body: '⏸️ The bot is paused for this conversation (a human took over, or the bot is off). Press “New conversation” to start clean, or Resume Bot in Conversations.' }]);
     } catch (e) { setError(e instanceof Error ? e.message : t('error')); }
     finally { setBusy(false); }
@@ -60,7 +61,7 @@ export default function SimulatorPage() {
       <div className="grid gap-4 lg:grid-cols-[300px_1fr]">
         <Card><CardContent className="space-y-3 p-4">
           <div className="space-y-1.5"><Label htmlFor="sim-name">{t('simName')}</Label><Input id="sim-name" value={name} onChange={(e) => setName(e.target.value)} /></div>
-          <div className="space-y-1.5"><Label htmlFor="sim-phone">{t('simPhone')}</Label><Input id="sim-phone" value={phone} onChange={(e) => setPhone(e.target.value)} /></div>
+          <div className="space-y-1.5"><Label htmlFor="sim-phone">{t('simPhone')}</Label><PhoneInput id="sim-phone" value={phone} onChange={setPhone} defaultCountry="US" /></div>
           <Button size="sm" variant="outline" disabled={busy} onClick={async () => {
             setBusy(true); setError('');
             try {

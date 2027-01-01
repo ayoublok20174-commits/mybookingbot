@@ -17,6 +17,18 @@ export default function KnowledgeBasePage() {
   const [rows, setRows] = React.useState<any[]>([]); const [error, setError] = React.useState<unknown>(null); const [loading, setLoading] = React.useState(true);
   const [title, setTitle] = React.useState(''); const [content, setContent] = React.useState(''); const [msg, setMsg] = React.useState(''); const [busy, setBusy] = React.useState(false);
   const fileRef = React.useRef<HTMLInputElement>(null);
+  const [media, setMedia] = React.useState<any[]>([]); const [trigger, setTrigger] = React.useState('');
+  const mediaRef = React.useRef<HTMLInputElement>(null);
+  const loadMedia = React.useCallback(() => { api<any>('/api/media-replies').then((d) => setMedia(asList(d, 'items'))).catch(() => {}); }, []);
+  React.useEffect(loadMedia, [loadMedia]);
+  async function uploadMedia(file: File) {
+    if (!trigger.trim()) { setMsg('Write trigger words first, e.g. price list, catalogue, menu'); return; }
+    setBusy(true); setMsg('');
+    const form = new FormData(); form.append('file', file); form.append('trigger', trigger.trim());
+    try { await apiForm('/api/media-replies', form); setTrigger(''); loadMedia(); }
+    catch (e) { setMsg(e instanceof Error ? e.message : t('error')); }
+    finally { setBusy(false); if (mediaRef.current) mediaRef.current.value = ''; }
+  }
   const load = React.useCallback(() => { setLoading(true); setError(null);
     api<any>('/api/kb').then((d) => setRows(asList(d, 'docs', 'documents', 'kb'))).catch(setError).finally(() => setLoading(false)); }, []);
   React.useEffect(load, [load]);
@@ -82,6 +94,26 @@ export default function KnowledgeBasePage() {
               </form>
             </CardContent></Card>
           </div>
+          <Card>
+            <CardHeader><CardTitle>Pre-made voice & PDF replies</CardTitle></CardHeader>
+            <CardContent className="space-y-3">
+              <p className="text-sm text-slate-600">Upload a ready voice audio or PDF. When a customer writes one of your trigger words, the bot sends that file. If you add nothing here, the bot replies with text only.</p>
+              {media.map((m) => (
+                <div key={m.id} className="flex flex-wrap items-center gap-2 rounded-lg bg-slate-50 p-3 text-sm">
+                  <Badge variant="secondary">{m.kind === 'audio' ? '🎙️ Voice' : '📄 PDF'}</Badge>
+                  <b>{m.fileName}</b><span className="text-slate-500">triggers: {m.trigger}</span>
+                  <Button size="sm" variant="destructive" className="ms-auto"
+                    onClick={async () => { await api(`/api/media-replies/${m.id}`, { method: 'DELETE' }); loadMedia(); }}>{t('delete')}</Button>
+                </div>
+              ))}
+              <div className="space-y-1.5"><Label htmlFor="media-trigger">Trigger words (comma separated)</Label>
+                <Input id="media-trigger" value={trigger} onChange={(e) => setTrigger(e.target.value)} placeholder="price list, catalogue, menu" /></div>
+              <input ref={mediaRef} type="file" accept="audio/*,application/pdf"
+                className="block w-full text-sm file:me-3 file:rounded-md file:border-0 file:bg-brand-600 file:px-4 file:py-2 file:text-white"
+                onChange={(e) => { const f = e.target.files?.[0]; if (f) uploadMedia(f); }} />
+              <p className="text-xs text-slate-500">Voice audio or PDF · max 5 MB</p>
+            </CardContent>
+          </Card>
         </div>
       )}
     </>

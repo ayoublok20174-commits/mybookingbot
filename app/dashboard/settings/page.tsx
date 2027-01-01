@@ -11,6 +11,7 @@ import { CountrySelect, CurrencySelect, ErrorBanner, KeysExplainer, Loading, Pag
 import { useLanguage, type TKey } from '@/lib/i18n';
 import { api } from '@/lib/api-client';
 import { currencyForCountry, detectDefaults } from '@/lib/utils';
+import { PhoneInput } from '@/components/phone-input';
 
 const DAYS: { key: string; label: TKey }[] = [
   { key: 'mon', label: 'mon' }, { key: 'tue', label: 'tue' }, { key: 'wed', label: 'wed' }, { key: 'thu', label: 'thu' },
@@ -53,6 +54,7 @@ export default function SettingsPage() {
   const [flags, setFlags] = React.useState({ botOn: true, voiceReply: false, notifyWhatsapp: true, notifyEmail: true });
   const [hours, setHours] = React.useState<Record<string, DayHours>>(defaultHours());
   const [services, setServices] = React.useState<Service[]>([]);
+  const [agents, setAgents] = React.useState<{ name: string; phone: string; available: boolean; from: string; to: string }[]>([]);
 
   const load = React.useCallback(() => {
     setLoading(true); setError(null);
@@ -79,6 +81,7 @@ export default function SettingsPage() {
         notifyEmail: Boolean(s.notifyEmail ?? parsed.notifyEmail ?? true),
       });
       setHours(normalizeHours(parsed.workingHours ?? s.workingHours));
+      setAgents(Array.isArray(parsed.humanAgents) ? parsed.humanAgents : []);
       const svc = parsed.bookingServices ?? s.bookingServices ?? [];
       setServices(Array.isArray(svc) ? svc.map((x: any) => typeof x === 'string'
         ? { name: x, duration: 30, price: 0 }
@@ -92,7 +95,7 @@ export default function SettingsPage() {
     try {
       await api('/api/settings', {
         method: 'PATCH',
-        json: { ...f, ...flags, handoffThreshold: Number(f.handoffThreshold), workingHours: hours, bookingServices: services },
+        json: { ...f, ...flags, handoffThreshold: Number(f.handoffThreshold), workingHours: hours, bookingServices: services, humanAgents: agents },
       });
       setMsg(t('saved'));
     } catch (err) { setMsg(err instanceof Error ? err.message : t('error')); }
@@ -233,13 +236,37 @@ export default function SettingsPage() {
             <CardContent className="grid gap-3 sm:grid-cols-2">
               {toggle('botOn', t('botIsOn'))}{toggle('voiceReply', t('voiceReply'))}
               {toggle('notifyWhatsapp', t('notifyWhatsapp'))}{toggle('notifyEmail', t('notifyEmail'))}
-              {text('ownerWhatsapp', t('ownerWhatsapp'), 'tel')}{text('ownerEmail', t('ownerEmail'), 'email')}
+              {text('ownerEmail', t('ownerEmail'), 'email')}
+              <div className="space-y-1.5"><Label>{t('ownerWhatsapp')}</Label>
+                <PhoneInput value={f.ownerWhatsapp} onChange={(v) => setF({ ...f, ownerWhatsapp: v })} /></div>
               <div className="space-y-1.5">
                 <Label htmlFor="s-threshold">{t('handoffThreshold')}</Label>
                 <Select id="s-threshold" value={thresholdValue} onChange={(e) => setF({ ...f, handoffThreshold: e.target.value })}>
                   {thresholdOptions.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
                 </Select>
               </div>
+            </CardContent>
+          </Card>
+          <Card>
+            <CardHeader><CardTitle>Human team (smart handoff)</CardTitle>
+              <p className="text-sm text-slate-500">When the bot does not know, it alerts one available human on WhatsApp. It rotates between available people (round-robin), never always the same one. Set hours in your store timezone; empty hours = always available when switched on.</p>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              {agents.map((a, i) => (
+                <div key={i} className="grid gap-2 rounded-lg bg-slate-50 p-3 sm:grid-cols-[1fr_1.4fr_auto_auto_auto]">
+                  <Input placeholder="Name" value={a.name} onChange={(e) => setAgents(agents.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} />
+                  <PhoneInput value={a.phone} onChange={(v) => setAgents(agents.map((x, j) => j === i ? { ...x, phone: v } : x))} />
+                  <label className="flex items-center gap-1.5 text-sm"><input type="checkbox" checked={a.available}
+                    onChange={(e) => setAgents(agents.map((x, j) => j === i ? { ...x, available: e.target.checked } : x))} /> Available</label>
+                  <span className="flex items-center gap-1">
+                    <Input type="time" className="w-28" value={a.from} onChange={(e) => setAgents(agents.map((x, j) => j === i ? { ...x, from: e.target.value } : x))} />
+                    –
+                    <Input type="time" className="w-28" value={a.to} onChange={(e) => setAgents(agents.map((x, j) => j === i ? { ...x, to: e.target.value } : x))} />
+                  </span>
+                  <Button variant="destructive" size="icon" onClick={() => setAgents(agents.filter((_, j) => j !== i))} aria-label="Remove"><Trash2 /></Button>
+                </div>
+              ))}
+              <Button variant="outline" onClick={() => setAgents([...agents, { name: '', phone: '', available: true, from: '', to: '' }])}><Plus /> Add human</Button>
             </CardContent>
           </Card>
           <Button type="submit" size="lg" disabled={busy}>{busy ? t('saving') : t('save')}</Button>

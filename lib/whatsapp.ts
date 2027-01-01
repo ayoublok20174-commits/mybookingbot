@@ -296,3 +296,26 @@ export async function queueSend(
   const r = await sendText(db, env, store, to, body, opts);
   return { ...r, queued };
 }
+
+/** Send a pre-made PDF/document file (uploaded in Teach your bot). */
+export async function sendDocument(
+  db: DB, env: SiyolaEnv, store: StoreRow, to: string,
+  base64: string, mimeType: string, fileName: string, caption = '',
+): Promise<SendResult> {
+  const dest = normalizePhone(to);
+  const creds = await getWhatsAppCredentials(env, store.whatsappPhoneNumberId);
+  const cfg = creds ? { ...whatsappConfig(env, store), token: creds.accessToken, phoneNumberId: store.whatsappPhoneNumberId } : whatsappConfig(env, store);
+  if (!cfg.token || !cfg.phoneNumberId) return { ok: true, demo: true };
+  try {
+    const form = new FormData();
+    form.append('messaging_product', 'whatsapp');
+    form.append('type', mimeType || 'application/pdf');
+    form.append('file', new Blob([base64ToBytes(base64) as BlobPart], { type: mimeType || 'application/pdf' }), fileName || 'file.pdf');
+    const up = await fetch(`${GRAPH}/${cfg.phoneNumberId}/media`, { method: 'POST', headers: { authorization: `Bearer ${cfg.token}` }, body: form });
+    const upData = (await up.json().catch(() => ({}))) as { id?: string; error?: { message?: string } };
+    if (!up.ok || !upData.id) return { ok: false, code: 'META_ERROR', error: upData.error?.message || `media upload ${up.status}` };
+    const r = await graphSend(env, store, { to: dest, type: 'document', document: { id: upData.id, filename: fileName || 'file.pdf', ...(caption ? { caption } : {}) } });
+    await logAndCount(db, store.id, { to: dest, type: 'document', whatsappMessageId: r.whatsappMessageId, status: r.demo ? 'demo' : r.ok ? 'sent' : 'failed' });
+    return r;
+  } catch (e) { return { ok: false, code: 'NETWORK', error: e instanceof Error ? e.message : 'document send failed' }; }
+}

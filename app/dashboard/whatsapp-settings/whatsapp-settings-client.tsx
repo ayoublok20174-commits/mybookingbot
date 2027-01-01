@@ -8,6 +8,7 @@ import { Label } from '@/components/ui/label';
 import { ErrorBanner, Loading, PageHeader } from '@/components/shared';
 import { api } from '@/lib/api-client';
 import { supabase } from '@/lib/supabase';
+import { PhoneInput, isValidPhone } from '@/components/phone-input';
 
 const WEBHOOK_URL = 'https://siyola.ayoublok20174.workers.dev/api/whatsapp/webhook';
 
@@ -17,6 +18,7 @@ export default function WhatsAppSettingsPage() {
   const [msg, setMsg] = React.useState('');
   const [busy, setBusy] = React.useState(false);
   const [connected, setConnected] = React.useState(false);
+  const [hasAppSecret, setHasAppSecret] = React.useState(false);
   const [storeId, setStoreId] = React.useState('');
   const [userId, setUserId] = React.useState('');
   const [f, setF] = React.useState({ phoneNumberId: '', accessToken: '', verifyToken: '', appSecret: '', whatsappNumber: '' });
@@ -33,9 +35,9 @@ export default function WhatsAppSettingsPage() {
       setStoreId(store.id);
       // Only non-secret columns are readable (enforced in Supabase). Tokens are never shown again.
       const { data: wa } = await supabase.from('whatsapp_settings')
-        .select('phone_number_id, whatsapp_number, connected_at').eq('user_id', user.id).maybeSingle();
+        .select('phone_number_id, whatsapp_number, connected_at, has_app_secret').eq('user_id', user.id).maybeSingle();
       if (wa) {
-        setConnected(true);
+        setConnected(true); setHasAppSecret(Boolean((wa as any).has_app_secret));
         setF((x) => ({ ...x, phoneNumberId: wa.phone_number_id ?? '', whatsappNumber: wa.whatsapp_number ?? '' }));
       } else if (store.whatsapp_number) {
         setF((x) => ({ ...x, whatsappNumber: store.whatsapp_number }));
@@ -55,9 +57,10 @@ export default function WhatsAppSettingsPage() {
       const phoneNumberId = f.phoneNumberId.trim();
       const whatsappNumber = f.whatsappNumber.replace(/[^\d+]/g, '');
       if (!/^\d{5,}$/.test(phoneNumberId)) throw new Error('Phone Number ID must be numbers only. Copy it from Meta → WhatsApp → API Setup.');
-      if (!whatsappNumber || whatsappNumber.replace(/\D/g, '').length < 7) throw new Error('Enter your WhatsApp number with country code, like +212600000000.');
+      if (!isValidPhone(whatsappNumber)) throw new Error('That WhatsApp number is not valid for the selected country.');
       if (!f.verifyToken.trim() && !connected) throw new Error('Add a Verify Token (or tap Generate), then paste the same token in Meta.');
       if (!f.accessToken.trim() && !connected) throw new Error('Paste your Temporary or Permanent Access Token from Meta.');
+      if (!f.appSecret.trim() && !hasAppSecret) throw new Error('App Secret is required — without it Meta messages are rejected and your bot cannot reply. Get it from Meta → App Settings → Basic → App Secret.');
 
       // 1) Test against Meta first (only when a token was pasted). Nothing is saved if Meta rejects it.
       if (f.accessToken.trim()) {
@@ -83,7 +86,7 @@ export default function WhatsAppSettingsPage() {
       await supabase.from('stores').update({ whatsapp_number: whatsappNumber }).eq('id', storeId);
       // 3) Link routing so incoming messages reach YOUR bot (your Teach data + Products).
       await api('/api/settings', { method: 'PATCH', json: { whatsappPhoneNumberId: phoneNumberId, ownerWhatsapp: whatsappNumber } });
-      setConnected(true);
+      setConnected(true); if (f.appSecret.trim()) setHasAppSecret(true);
       setF((x) => ({ ...x, accessToken: '', appSecret: '' }));
       setMsg('✅ Connected! Your WhatsApp number is saved to your store only. Now finish step 2 below in Meta, then send a message to your number to test your bot.');
     } catch (e) { setError(e); } finally { setBusy(false); }
@@ -116,6 +119,11 @@ export default function WhatsAppSettingsPage() {
       <PageHeader title="WhatsApp Settings" />
       {error ? <ErrorBanner error={error} onRetry={load} /> : null}
       {msg && <p className="rounded-lg bg-brand-50 p-3 text-sm text-brand-800" role="status">{msg}</p>}
+      {connected && !hasAppSecret && (
+        <p className="rounded-lg bg-red-50 p-3 text-sm font-medium text-red-800" role="alert">
+          ⚠️ Your bot cannot reply on real WhatsApp yet: App Secret is missing. Paste it below (Meta → App Settings → Basic → App Secret) and click Save changes. Then send a new WhatsApp message to your number.
+        </p>
+      )}
 
       <Card>
         <CardHeader>
@@ -141,10 +149,14 @@ export default function WhatsAppSettingsPage() {
             </div>
             <p className="text-xs text-slate-500">You choose this. Paste the exact same token in Meta in Step 2.</p>
           </div>
-          {field('whatsappNumber', 'WhatsApp Number', 'Your business number with country code.', 'tel', '+212600000000')}
-          {field('appSecret', 'App Secret (recommended)',
-            'Meta → App Settings → Basic → App Secret. This proves incoming messages really come from Meta. Strongly recommended.',
-            'password', connected ? '•••••••• saved (if added)' : 'Paste your app secret')}
+          <div className="space-y-1.5">
+            <Label htmlFor="whatsappNumber">WhatsApp Number</Label>
+            <PhoneInput id="whatsappNumber" value={f.whatsappNumber} onChange={(v) => set('whatsappNumber', v)} />
+            <p className="text-xs text-slate-500">Pick your country — the code is added for you. Green means the number is correct.</p>
+          </div>
+          {field('appSecret', 'App Secret (required)',
+            'Meta → App Settings → Basic → App Secret. REQUIRED: without it, incoming WhatsApp messages are rejected and your bot will not reply.',
+            'password', hasAppSecret ? '•••••••• saved' : 'Paste your app secret')}
           <div className="flex flex-wrap gap-2 pt-2">
             <Button onClick={connect} disabled={busy}><PlugZap /> {busy ? 'Connecting…' : connected ? 'Save changes' : 'Connect'}</Button>
             {connected && <Button variant="outline" onClick={disconnect} disabled={busy}><Trash2 /> Disconnect</Button>}

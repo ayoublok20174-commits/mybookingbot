@@ -501,6 +501,34 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       }
     }
 
+    // ---- pre-made media replies (voice / PDF) ----
+    if (route === 'media-replies' && method === 'GET') {
+      const e = needStore(); if (e) return e;
+      const rows = await db.select().from(schema.mediaReplies).where(eq(schema.mediaReplies.storeId, storeId!));
+      return json({ items: rows.map(({ base64, ...r }) => r) });
+    }
+    if (route === 'media-replies' && method === 'POST') {
+      const e = needStore(); if (e) return e;
+      const form = await req.formData().catch(() => null);
+      const file = form?.get('file'); const trigger = str(form?.get('trigger')).trim().slice(0, 300);
+      if (!(file instanceof File) || !trigger) return err('Choose a voice/PDF file and write trigger words (e.g. price list, catalogue).');
+      if (file.size > 5 * 1024 * 1024) return err('File too large (max 5 MB).', 413, 'FILE_TOO_LARGE');
+      const kind = file.type.startsWith('audio/') ? 'audio' : file.type === 'application/pdf' ? 'pdf' : '';
+      if (!kind) return err('Only voice audio files and PDF files are allowed here.');
+      const { bytesToBase64 } = await import('@/lib/util');
+      const id = uid();
+      await db.insert(schema.mediaReplies).values({
+        id, storeId: storeId!, kind, trigger, fileName: file.name, mimeType: file.type,
+        base64: bytesToBase64(new Uint8Array(await file.arrayBuffer())), createdAt: nowISO(),
+      });
+      return json({ ok: true, id, kind }, 201);
+    }
+    if (seg[0] === 'media-replies' && seg[1] && method === 'DELETE') {
+      const e = needStore(); if (e) return e;
+      await db.delete(schema.mediaReplies).where(and(eq(schema.mediaReplies.id, seg[1]), eq(schema.mediaReplies.storeId, storeId!)));
+      return json({ ok: true });
+    }
+
     // ---- WhatsApp Settings: test pasted credentials against Meta (no save) ----
     if (route === 'whatsapp-test' && method === 'POST') {
       const e = needStore(); if (e) return e;
@@ -560,6 +588,14 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
         merged.workingHours = incoming.workingHours as typeof merged.workingHours;
       }
       if (incoming.welcome !== undefined) merged.welcome = str(incoming.welcome).slice(0, 1000);
+      if (incoming.humanAgents !== undefined) {
+        merged.humanAgents = Array.isArray(incoming.humanAgents)
+          ? incoming.humanAgents.slice(0, 20).map((a: any) => ({
+              name: str(a?.name).slice(0, 80), phone: str(a?.phone).slice(0, 32),
+              available: a?.available !== false, from: str(a?.from).slice(0, 5), to: str(a?.to).slice(0, 5),
+            })).filter((a: any) => a.phone)
+          : [];
+      }
       if (incoming.handoffThreshold !== undefined) {
         merged.handoffThreshold = Math.min(1, Math.max(0, num(incoming.handoffThreshold, current.handoffThreshold)));
       }
@@ -696,7 +732,7 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
       });
       return json({
         sessionId, conversationId: conversation.id,
-        replies: result.replies.map((r) => ({ type: r.type, body: r.body, ...(r.audioBase64 ? { audioBase64: r.audioBase64, mimeType: r.mimeType } : {}) })),
+        replies: result.replies.map((r) => ({ type: r.type, body: r.body, ...(r.audioBase64 ? { audioBase64: r.audioBase64, mimeType: r.mimeType } : {}), ...(r.documentBase64 ? { documentBase64: r.documentBase64, fileName: r.fileName, mimeType: r.mimeType } : {}) })),
         botStatus: result.botStatus, confidence: result.confidence, intent: result.intent, language: result.language,
       });
     }
