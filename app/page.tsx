@@ -196,15 +196,61 @@ export default function Landing() {
         </div>
       </section>
 
-      <footer className="border-t border-slate-100 px-4 py-8 text-center text-sm text-slate-500">{t('footer')}</footer>
+      <footer className="border-t border-slate-100 bg-slate-50 px-4 py-12">
+        <div className="mx-auto grid max-w-6xl gap-8 text-sm text-slate-600 sm:grid-cols-4">
+          <div>
+            <div className="mb-2 flex items-center gap-2 font-bold text-ink">
+              <span className="grid size-8 place-items-center rounded-full bg-brand-600 text-white"><MessageCircle className="size-4" /></span>
+              {t('appName')}
+            </div>
+            <p>{t('tagline')}</p>
+            <div className="mt-4 flex gap-2" aria-label="Social media">
+              {['Instagram', 'Facebook', 'X', 'LinkedIn', 'YouTube', 'TikTok'].map((name) => (
+                <a key={name} href="#" aria-label={name} title={name}
+                  className="grid size-8 place-items-center rounded-full border border-slate-200 bg-white text-xs font-semibold text-slate-500 transition hover:text-brand-700">
+                  {name[0]}
+                </a>
+              ))}
+            </div>
+          </div>
+          <div>
+            <h3 className="mb-3 font-semibold text-ink">Product</h3>
+            <ul className="space-y-2">
+              <li><a className="hover:underline" href="#pricing">{l.pricing}</a></li>
+              <li><a className="hover:underline" href="#sectors">{l.sectors}</a></li>
+              <li><a className="hover:underline" href="#how-it-works">{l.how}</a></li>
+              <li><a className="hover:underline" href="#blog">{l.blog}</a></li>
+            </ul>
+          </div>
+          <div>
+            <h3 className="mb-3 font-semibold text-ink">Legal</h3>
+            <ul className="space-y-2">
+              <li><Link className="hover:underline" href="/privacy">Privacy Policy</Link></li>
+              <li><Link className="hover:underline" href="/terms">Terms of Service</Link></li>
+              <li><Link className="hover:underline" href="/refund">Refund Policy</Link></li>
+              <li><Link className="hover:underline" href="/copyright">Copyright</Link></li>
+            </ul>
+          </div>
+          <div>
+            <h3 className="mb-3 font-semibold text-ink">{l.contact}</h3>
+            <ul className="space-y-2">
+              <li><a className="hover:underline" href="mailto:servicekarfi@gmail.com">servicekarfi@gmail.com</a></li>
+              <li><a className="hover:underline" href="https://wa.me/212698101518" target="_blank" rel="noreferrer">WhatsApp: +212 698 101 518</a></li>
+            </ul>
+          </div>
+        </div>
+        <p className="mx-auto mt-10 max-w-6xl border-t border-slate-200 pt-5 text-center text-xs text-slate-400">
+          © 2027 {t('appName')}. All rights reserved. WhatsApp is a trademark of Meta Platforms, Inc.
+        </p>
+      </footer>
 
       {/* Floating contact buttons — the only two on the page */}
       <a href="mailto:servicekarfi@gmail.com?subject=Siyola%20question" aria-label="Contact us by email"
-        className="fixed bottom-5 left-5 z-30 flex items-center gap-2 rounded-full bg-ink px-4 py-2.5 text-sm font-medium text-white shadow-lg transition hover:scale-105">
+        className="fixed bottom-5 left-5 z-30 flex items-center gap-2 rounded-full border border-slate-200 bg-white/95 px-4 py-2 text-sm font-medium text-slate-700 shadow-md backdrop-blur transition hover:shadow-lg">
         <Mail className="size-4" /> {l.contact}
       </a>
       <a href="https://wa.me/212698101518?text=Hello%20Siyola!" target="_blank" rel="noreferrer" aria-label="Chat on WhatsApp"
-        className="fixed bottom-5 right-5 z-30 grid size-14 animate-bounce place-items-center rounded-full bg-[#25D366] text-white shadow-lg transition hover:scale-110">
+        className="fixed bottom-5 right-5 z-30 grid size-12 place-items-center rounded-full bg-[#25D366] text-white shadow-md transition hover:scale-105 hover:shadow-lg">
         <svg viewBox="0 0 32 32" className="size-8 fill-current" aria-hidden="true"><path d="M16 3C9.4 3 4 8.3 4 14.9c0 2.6.8 5 2.3 7L4.5 29l7.3-1.9c1.3.7 2.7 1 4.2 1 6.6 0 12-5.3 12-11.9S22.6 3 16 3zm0 21.7c-1.5 0-2.9-.4-4.2-1.1l-.3-.2-3.1.8.8-3-.2-.3c-.9-1.4-1.4-3-1.4-4.7C7.6 10.6 11.4 6.9 16 6.9s8.4 3.7 8.4 8.3-3.8 9.5-8.4 9.5zm4.6-6.9c-.3-.1-1.5-.7-1.7-.8-.2-.1-.4-.1-.6.1-.2.3-.7.8-.8 1-.1.2-.3.2-.5.1-2.3-1.1-3.8-2.6-4.7-4.2-.2-.4.2-.4.6-1.3.1-.2 0-.4 0-.5l-.8-1.8c-.2-.5-.4-.4-.6-.4h-.5c-.2 0-.5.1-.7.3-.9.9-1.1 2.2-.2 4.1 1.1 2.4 2.9 4.4 5.3 5.7 2 .9 2.4 1 3.3.8.5-.1 1.5-.6 1.7-1.2.2-.6.2-1.1.1-1.2 0-.1-.2-.2-.5-.3z"/></svg>
       </a>
     </div>
