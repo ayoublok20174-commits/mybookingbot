@@ -91,7 +91,7 @@ const LATIN_WORDS: Record<string, string[]> = {
   sq: ['përshëndetje', 'pershendetje', 'faleminderit', 'dua', 'rezervoj', 'takim', 'çmimi', 'cmimi', 'sa', 'kur', 'ku', 'produkte', 'nesër', 'neser'],
   hr: ['bok', 'hvala', 'želim', 'zelim', 'rezervirati', 'termin', 'cijena', 'koliko', 'kada', 'gdje', 'proizvodi', 'sutra'],
   uz: ['salom', 'rahmat', 'men', 'xohlayman', 'bron', 'qilish', 'narx', 'qancha', 'qachon', 'qayerda', 'mahsulotlar', 'ertaga'],
-  az: ['salam', 'təşəkkür', 'tesekkur', 'istəyirəm', 'isteyirem', 'rezerv', 'qiymət', 'qiymet', 'nə', 'qədər', 'qeder', 'nə', 'vaxt', 'harada', 'məhsullar', 'sabah'],
+  az: ['təşəkkür', 'tesekkur', 'istəyirəm', 'isteyirem', 'rezerv', 'qiymət', 'qiymet', 'nə', 'qədər', 'qeder', 'nə', 'vaxt', 'harada', 'məhsullar', 'sabah'],
 };
 const SCRIPT_RANGES: [RegExp, string][] = [
   [/[\u0590-\u05FF]/g, 'he'], // Hebrew
@@ -122,6 +122,7 @@ export function detectLanguage(text: string, fallback: Lang = 'en'): Lang {
   const t = ` ${text.toLowerCase()} `;
   if (!text.trim()) return fb;
   // Dialects first (word markers beat generic script).
+  if (/^\s*(salam|salaam|assalamu alaikum|assalamualaikum)\b/.test(text.toLowerCase())) return 'ar-MA';
   if (DARIJA.some((w) => t.includes(w))) return 'ar-MA';
   if (GULF.some((w) => t.includes(w))) return 'ar-SA';
   if (URDU_WORDS.some((w) => t.includes(w))) return 'ur';
@@ -470,7 +471,7 @@ const YES = ['yes', 'yeah', 'yep', 'confirm', 'ok', 'okay', 'نعم', 'ايه', 
   'sì', 'certo', 'ja', 'tak', 'ndiyo', 'vâng', 'oo', 'évet', 'ano', 'da'];
 const NO = ['no', 'nope', 'لا', 'لأ', 'non', 'ما بغيتش', 'nein', 'não', 'nao', 'hayır', 'hayir',
   'نہیں', 'नहीं', 'tidak', 'nggak', 'no', 'nee', 'nie', 'hapana', 'không', 'hindi', 'nem', 'ne'];
-const GREET = ['hi', 'hello', 'hey', 'السلام', 'مرحبا', 'أهلا', 'اهلا', 'سلام', 'bonjour', 'salut', 'هلا',
+const GREET = ['hi', 'hello', 'hey', 'salam', 'salaam', 'assalamu alaikum', 'assalamualaikum', 'السلام', 'مرحبا', 'أهلا', 'اهلا', 'سلام', 'bonjour', 'salut', 'هلا',
   'hola', 'buenos días', 'buenas', 'hallo', 'guten tag', 'olá', 'ola', 'merhaba', 'selam',
   'السلام علیکم', 'नमस्ते', 'halo', 'ciao', 'hoi', 'cześć', 'czesc', 'jambo', 'habari', 'xin chào', 'kamusta', 'hej'];
 const PRICE_WORDS = ['price', 'how much', 'cost', 'سعر', 'بشحال', 'شحال', 'كم سعر', 'بكم', 'prix', 'combien',
@@ -594,7 +595,7 @@ export async function processIncoming(db: DB, env: SiyolaEnv, input: Incoming): 
 
   const ai = await getAIProvider(env);
   // Any-language canned flow strings when an AI key is configured.
-  await ensureCannedLanguage(ai, language);
+  if (!GREET.includes(rawText.trim().toLowerCase().replace(/[!.,؟?]+$/, ''))) await ensureCannedLanguage(ai, language);
   const voicePrefix: BotReply[] = input.wasAudio && input.transcript
     ? say(t(language, 'heard', { transcript: input.transcript })) : [];
   const withVoice = async (replies: BotReply[], status: string, conf: number, intent: string) => {
