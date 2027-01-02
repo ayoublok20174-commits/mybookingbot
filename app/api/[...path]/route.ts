@@ -218,6 +218,17 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
         const sd = (await subs.json().catch(() => ({}))) as any;
         steps.push({ step: 'App webhook subscriptions', ok: subs.ok, detail: JSON.stringify(sd?.data ?? sd?.error?.message ?? sd) });
       }
+      if (str(b.mode) === 'diagnostics') {
+        if (appD?.id && creds.appSecret) {
+          const reset = await fetch(`https://graph.facebook.com/v21.0/${appD.id}/subscriptions`, {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ object: 'whatsapp_business_account', callback_url: 'https://siyola.ayoublok20174.workers.dev/api/whatsapp/webhook', verify_token: creds.verifyToken, fields: 'messages', access_token: `${appD.id}|${creds.appSecret}` }),
+          });
+          const rd = (await reset.json().catch(() => ({}))) as any;
+          steps.push({ step: 'Reset app subscription (messages only)', ok: reset.ok, detail: JSON.stringify(rd) });
+        }
+        return json({ steps });
+      }
       // 2) Send real test message to owner number
       const { sendText, sendTemplate } = await import('@/lib/whatsapp');
       const sent = await sendText(db, env, storeRow, to, 'Salam! ✅ Siyola automatic self-test: your bot can send on real WhatsApp.', { skipWindowCheck: true });

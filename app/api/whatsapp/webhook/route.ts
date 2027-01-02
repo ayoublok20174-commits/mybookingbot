@@ -89,6 +89,13 @@ export async function POST(req: NextRequest) {
     } catch { /* diagnostics only */ }
     // Public deploy without APP_SECRET: anyone could forge inbound
     // messages/bookings. Fail closed; set APP_SECRET (Meta app secret).
+    // Unknown Phone Number ID (e.g. Meta dashboard test payload): acknowledge with 200
+    // so Meta stops retrying for days; nothing is processed for unknown stores.
+    try {
+      const { db } = await ensureReady();
+      const known = firstPhoneId ? (await db.select().from(schema.stores).where(eq(schema.stores.whatsappPhoneNumberId, firstPhoneId)).limit(1))[0] : undefined;
+      if (!known && !storeCreds) return Response.json({ ok: true, ignored: 'unknown phone_number_id' });
+    } catch { /* fall through */ }
     console.error('[webhook] APP_SECRET not set on a public deploy — rejecting unsigned webhook.');
     return new Response('Webhook signature not configured', { status: 401 });
   }
