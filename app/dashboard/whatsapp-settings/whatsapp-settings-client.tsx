@@ -29,6 +29,12 @@ export default function WhatsAppSettingsPage() {
   const [testing, setTesting] = React.useState(false);
   const [wabaNote, setWabaNote] = React.useState('');
   React.useEffect(() => {
+    api<any>('/api/settings').then((r) => {
+      const saved = r?.settings?.testNumber || r?.settings?.ownerWhatsapp;
+      if (saved) setTestTo(saved);
+    }).catch(() => {});
+  }, []);
+  React.useEffect(() => {
     if (!connected) return;
     api<any>('/api/whatsapp-waba').then((r) => {
       if (r.wabaId) { setWabaId(r.wabaId); setWabaNote('✅ Found automatically from your saved token — you do not need to search.'); }
@@ -194,7 +200,7 @@ export default function WhatsAppSettingsPage() {
           </div>
           <div className="space-y-1.5">
             <Label>Your personal WhatsApp number (to receive the test reply)</Label>
-            <PhoneInput value={testTo} onChange={setTestTo} />
+            <PhoneInput value={testTo} onChange={(v) => { setTestTo(v); if (isValidPhone(v)) api('/api/settings', { method: 'PATCH', json: { testNumber: v, ownerWhatsapp: v } }).catch(() => {}); }} />
           </div>
           <Button disabled={testing || !connected} onClick={async () => {
             setTesting(true); setTestSteps(null);

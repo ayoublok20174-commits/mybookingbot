@@ -836,6 +836,8 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
         await db.update(schema.stores).set({ settingsJson: JSON.stringify(settings) }).where(eq(schema.stores.id, storeId!)).catch(() => {});
       }
       if (to) {
+        const settings = parseSettings(storeRow.settingsJson); settings.testNumber = to;
+        await db.update(schema.stores).set({ settingsJson: JSON.stringify(settings), ownerWhatsapp: to }).where(eq(schema.stores.id, storeId!)).catch(() => {});
         const { sendText, sendTemplate } = await import('@/lib/whatsapp');
         const r = await sendText(db, env, storeRow, to, 'Salam! ✅ This is your Siyola bot replying on real WhatsApp. Now send me a message and I will answer you.', { skipWindowCheck: true });
         if (r.ok) steps.push({ step: 'Send test reply to your WhatsApp', ok: true, detail: `Sent to ${to} — check your WhatsApp now` });
@@ -912,6 +914,7 @@ async function handle(req: NextRequest, path: string[]): Promise<NextResponse> {
         merged.workingHours = incoming.workingHours as typeof merged.workingHours;
       }
       if (incoming.welcome !== undefined) merged.welcome = str(incoming.welcome).slice(0, 1000);
+      if (incoming.testNumber !== undefined) merged.testNumber = str(incoming.testNumber).slice(0, 32);
       if (incoming.humanAgents !== undefined) {
         merged.humanAgents = Array.isArray(incoming.humanAgents)
           ? incoming.humanAgents.slice(0, 20).map((a: any) => ({
